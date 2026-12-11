@@ -1,0 +1,1135 @@
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import queue
+import threading
+from typing import Any, Dict, List, Optional
+
+from core.test_engine import StepSummaryRecord, TestEngine, format_duration_hms
+from drivers import (
+    AgilentE3633ADriver,
+    AgilentE3648ADriver,
+    MockGP10LoggerDriver,
+    MockPowerMeterDriver,
+    MockPSUDriver,
+    YokogawaGP10Driver,
+    YokogawaWTDriver,
+)
+from reporting import ReportExporter
+from reporting.exporter import get_app_base_dir, get_local_appdata_dir, resolve_writable_dir
+from .settings_dialog import SettingsDialogController
+from .tooltip import ToolTip
+
+
+def _default_config_path() -> Path:
+    return get_app_base_dir() / "config" / "settings.json"
+
+
+def _fallback_config_path() -> Path:
+    return get_local_appdata_dir() / "config" / "settings.json"
+
+
+def load_settings(config_path: Optional[Path] = None) -> Dict[str, Any]:
+    if config_path is not None:
+        with open(config_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    fb = _fallback_config_path()
+    if fb.exists():
+        with open(fb, "r", encoding="utf-8") as f:
+            return json.load(f)
+    with open(_default_config_path(), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_settings(settings: Dict[str, Any], config_path: Optional[Path] = None) -> Path:
+    path = config_path or _default_config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+        return path
+    except (PermissionError, OSError):
+        if config_path is not None:
+            raise
+        fb = _fallback_config_path()
+        fb.parent.mkdir(parents=True, exist_ok=True)
+        with open(fb, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+        return fb
+
+
+class ThermalDeratingApp:
+    """Minimalist CustomTkinter desktop GUI for IECEx Thermal Derating (Phases 1–4)."""
+
+    def __init__(self, settings: Optional[Dict[str, Any]] = None) -> None:
+        self.settings = settings or load_settings()
+        self.psu: Any = None
+        self.power_meter: Any = None
+        self.logger: Any = None
+        self.exporter: Optional[ReportExporter] = None
+        self.engine: Optional[TestEngine] = None
+        self._worker_thread: Optional[threading.Thread] = None
+        self._state_lock = threading.Lock()
+        self._log_queue: "queue.Queue[str]" = queue.Queue()
+        self._test_running: bool = False
+        self._pending_completion_notice: Optional[tuple[str, str, str]] = None
+        self._pending_tc_warning: Optional[str] = None
+        self._tc_warning_active: bool = False
+        self._force_table_refresh: bool = False
+        self.loaded_past_csv_name: Optional[str] = None
+        self.loaded_past_metadata: Dict[str, str] = {}
+
+        out_cfg = self.settings.get("output", {})
+        self.raw_dir, raw_fb = resolve_writable_dir(out_cfg.get("raw_dir", "logs"), "logs")
+        self.reports_dir, rep_fb = resolve_writable_dir(out_cfg.get("reports_dir", "reports"), "reports")
+        self.used_fallback_dir: bool = raw_fb or rep_fb
+
+        self.equipment_labels = {
+            "psu": "PSU • Not Connected",
+            "meter": "Power Meter • Not Connected",
+            "logger": "Data Logger • Not Connected",
+        }
+        self.connection_errors: Dict[str, str] = {}
+        self.step_rows: List[Dict[str, Any]] = []
+        self.step_records: List[StepSummaryRecord] = []
+        self.time_history_min: List[float] = []
+        self.temp_history_c: List[float] = []
+        self.latest_sample: Dict[str, Any] = {}
+        self.last_stop_reason: str = ""
+        self.last_duration_formatted: str = "00:00:00"
+
+    def log_event(self, level: str, message: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._log_queue.put(f"[{stamp}] [{level.upper()}] {message}")
+
+    def open_raw_folder(self) -> Path:
+        if self.exporter is not None:
+            raw_dir = self.exporter.raw_dir
+        else:
+            raw_dir, _ = resolve_writable_dir(self.settings.get("output", {}).get("raw_dir", "logs"), "logs")
+            self.raw_dir = raw_dir
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt" and hasattr(os, "startfile"):
+            try:
+                os.startfile(str(raw_dir.resolve()))
+            except Exception:
+                pass
+        return raw_dir.resolve()
+
+    def connect_equipment(self) -> Dict[str, str]:
+        self.connection_errors.clear()
+        sim_mode = bool(self.settings.get("simulation_mode", True))
+        uut_cfg = self.settings.get("uut", {})
+        psu_cfg = self.settings.get("psu", {})
+        wt_cfg = self.settings.get("power_meter", {})
+        gp10_cfg = self.settings.get("logger_gp10", {})
+
+        res_raw = str(uut_cfg.get("series_resistor", "")).strip()
+        series_ohm = None if not res_raw or res_raw.lower() in ("none", "none (direct)", "0", "n/a") else float(res_raw)
+
+        if sim_mode:
+            psu_model = psu_cfg.get("model_preference", "Agilent E3648A")
+            if str(psu_model).upper() == "AUTO":
+                psu_model = "Agilent E3648A"
+            self.psu = MockPSUDriver(
+                model=psu_model,
+                visa_address=psu_cfg.get("visa_address", "GPIB0::5"),
+                channel=int(psu_cfg.get("e3648a_channel", 1)),
+                voltage_range=psu_cfg.get("voltage_range", "HIGH_20V"),
+            )
+            self.power_meter = MockPowerMeterDriver(
+                psu=self.psu,
+                model="WT310E",
+                visa_address=wt_cfg.get("visa_address", "GPIB0::1"),
+                series_resistor_ohm=series_ohm,
+                auto_range=bool(wt_cfg.get("auto_range", True)),
+            )
+            self.logger = MockGP10LoggerDriver(
+                ip_address=gp10_cfg.get("ip_address", "192.168.1.50"),
+                protocol=gp10_cfg.get("protocol", "ASCII"),
+                port=int(gp10_cfg.get("port", 34434)),
+                lead_channel=gp10_cfg.get("lead_channel", "0004"),
+                ambient_channel=gp10_cfg.get("ambient_channel", "0005"),
+                time_scale=float(self.settings.get("sim_time_scale", 10.0)),
+            )
+        else:
+            pref = str(psu_cfg.get("model_preference", "E3648A")).upper()
+            if "3633" in pref:
+                self.psu = AgilentE3633ADriver(
+                    visa_address=psu_cfg.get("visa_address", "GPIB0::5"),
+                    voltage_range=psu_cfg.get("voltage_range", "HIGH_20V"),
+                )
+            else:
+                self.psu = AgilentE3648ADriver(
+                    visa_address=psu_cfg.get("visa_address", "GPIB0::5"),
+                    channel=int(psu_cfg.get("e3648a_channel", 1)),
+                    voltage_range=psu_cfg.get("voltage_range", "HIGH_20V"),
+                )
+            self.power_meter = YokogawaWTDriver(
+                visa_address=wt_cfg.get("visa_address", "GPIB0::1"),
+                auto_range=bool(wt_cfg.get("auto_range", True)),
+            )
+            self.logger = YokogawaGP10Driver(
+                ip_address=gp10_cfg.get("ip_address", "192.168.1.50"),
+                protocol=gp10_cfg.get("protocol", "ASCII"),
+                port=int(gp10_cfg.get("port", 34434)),
+                lead_channel=gp10_cfg.get("lead_channel", "0004"),
+                ambient_channel=gp10_cfg.get("ambient_channel", "0005"),
+            )
+
+        psu_res = self.psu.connect()
+        wt_res = self.power_meter.connect()
+        gp10_res = self.logger.connect()
+
+        self.equipment_labels = {
+            "psu": f"{psu_res['identity']} • {self.psu.visa_address}",
+            "meter": f"{wt_res['identity']} • {self.power_meter.visa_address}",
+            "logger": f"{gp10_res['identity']} • {self.logger.ip_address}:{self.logger.port}",
+        }
+        mode_tag = "SIMULATION" if sim_mode else "LIVE"
+        self.log_event("INFO", f"Connected ({mode_tag}) PSU: {self.equipment_labels['psu']}")
+        self.log_event("INFO", f"Connected ({mode_tag}) Meter: {self.equipment_labels['meter']}")
+        self.log_event("INFO", f"Connected ({mode_tag}) Logger: {self.equipment_labels['logger']}")
+        return dict(self.equipment_labels)
+
+    def start_test(
+        self,
+        run_in_background: bool = False,
+        max_steps: Optional[int] = None,
+        sim_sleep_s: float = 0.0,
+    ) -> Optional[Dict[str, Any]]:
+        if self.psu is None or self.power_meter is None or self.logger is None:
+            self.connect_equipment()
+
+        with self._state_lock:
+            self.step_rows.clear()
+            self.step_records.clear()
+            self.time_history_min.clear()
+            self.temp_history_c.clear()
+            self.latest_sample = {}
+            self.last_stop_reason = ""
+            self.last_duration_formatted = "00:00:00"
+            self.loaded_past_csv_name = None
+            self.loaded_past_metadata = {}
+            self._test_running = True
+            self._pending_completion_notice = None
+            self._pending_tc_warning = None
+            self._tc_warning_active = False
+            self._force_table_refresh = True
+
+        self.exporter = ReportExporter(settings=self.settings, equipment_info=self.equipment_labels)
+        self.raw_dir = self.exporter.raw_dir
+        self.reports_dir = self.exporter.reports_dir
+        self.used_fallback_dir = self.exporter.used_fallback_dir
+        self.log_event("INFO", f"Raw 1 Hz CSV: {self.exporter.raw_csv_path}")
+        if self.used_fallback_dir:
+            self.log_event("WARN", f"Using LocalAppData fallback directory: {self.reports_dir}")
+
+        def _on_sample(sample: Dict[str, Any]) -> None:
+            with self._state_lock:
+                self.latest_sample = dict(sample)
+                self.time_history_min.append(float(sample["elapsed_s"]) / 60.0)
+                self.temp_history_c.append(float(sample["lead_filtered_c"]))
+            if self.exporter is not None:
+                self.exporter.append_raw_sample(sample)
+
+        def _on_step(rec: StepSummaryRecord) -> None:
+            dur_fmt = format_duration_hms(self.engine.get_elapsed_duration_s()) if self.engine is not None else "00:00:00"
+            with self._state_lock:
+                self.step_records.append(rec)
+                self.step_rows.append(rec.to_dict())
+                self.last_duration_formatted = dur_fmt
+                records_snapshot = list(self.step_records)
+                self._force_table_refresh = True
+            if self.exporter is not None and self.settings.get("output", {}).get("auto_save_per_step", True):
+                saved = self.exporter.write_summary_csv(records_snapshot, duration_formatted=dur_fmt)
+                self.log_event("INFO", f"Auto-saved Summary CSV: {saved}")
+
+        def _on_finished(res: Dict[str, Any]) -> None:
+            stop_reason = res.get("stop_reason", "") or "Completed"
+            dur_fmt = str(res.get("duration_formatted", "00:00:00"))
+            with self._state_lock:
+                self.last_stop_reason = stop_reason
+                self.last_duration_formatted = dur_fmt
+                self._test_running = False
+                self._tc_warning_active = False
+                records_snapshot = list(self.step_records)
+                self._force_table_refresh = True
+
+            saved_name = "-"
+            if self.exporter is not None:
+                saved = self.exporter.write_summary_csv(
+                    records_snapshot,
+                    stop_reason=stop_reason,
+                    duration_formatted=dur_fmt,
+                )
+                saved_name = saved.name
+                self.log_event("INFO", f"Final Summary CSV saved (Duration {dur_fmt}): {saved}")
+
+            stable_count = sum(1 for r in records_snapshot if r.record_type == "STABLE")
+            peak_lead_txt = f"{max((r.max_lead_c for r in records_snapshot), default=0.0):.1f} °C" if records_snapshot else "-"
+            psu_state = "OUTPUT OFF (Confirmed)" if not res.get("output_on", False) else "OUTPUT ON (Check PSU!)"
+
+            reason_upper = stop_reason.upper()
+            if "TC_OPEN_FAULT" in reason_upper:
+                kind = "error"
+                title = "Thermocouple Open / Burnout Fault"
+            elif "CUTOFF" in reason_upper or "OVERLOAD" in reason_upper or "(OL)" in reason_upper or "TC FAULT" in reason_upper:
+                kind = "warning"
+                title = "Test Stopped — Safety Cutoff / Fault"
+            elif "STOPPED BY OPERATOR" in reason_upper:
+                kind = "info"
+                title = "Test Stopped Safely"
+            else:
+                kind = "info"
+                title = "Test Completed"
+
+            body = (
+                f"Status: {stop_reason}\n"
+                f"PSU State: {psu_state}\n"
+                f"Test Duration: {dur_fmt}\n"
+                f"Stable Steps Recorded: {stable_count} (Peak Lead: {peak_lead_txt})\n"
+                f"Saved Summary File: {saved_name}"
+            )
+            with self._state_lock:
+                self._pending_completion_notice = (kind, title, body)
+
+        def _on_tc_warning(reason: str) -> None:
+            with self._state_lock:
+                self._pending_tc_warning = reason
+                self._tc_warning_active = True
+
+        self.engine = TestEngine(
+            psu=self.psu,
+            power_meter=self.power_meter,
+            logger=self.logger,
+            settings=self.settings,
+            on_sample=_on_sample,
+            on_step_recorded=_on_step,
+            on_finished=_on_finished,
+            on_log=self.log_event,
+            on_tc_warning=_on_tc_warning,
+        )
+
+        if run_in_background:
+            self._worker_thread = threading.Thread(
+                target=self.engine.run,
+                kwargs={"max_steps": max_steps, "sim_sleep_s": sim_sleep_s},
+                daemon=True,
+            )
+            self._worker_thread.start()
+            return None
+
+        return self.engine.run(max_steps=max_steps, sim_sleep_s=sim_sleep_s)
+
+    def stop_test(self) -> None:
+        if self.engine is not None:
+            self.engine.request_stop()
+
+    def launch_gui(self) -> None:
+        import customtkinter as ctk
+        from tkinter import filedialog, messagebox, ttk
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.figure import Figure
+
+        ctk.set_appearance_mode("light")
+        root = ctk.CTk()
+        root.title(self.settings.get("app_name", "IECEx Thermal Derating"))
+        root.geometry("1340x800")
+        if os.name == "nt":
+            root.after(0, lambda: root.state("zoomed"))
+
+        # --- Top Bar ---
+        top = ctk.CTkFrame(root, fg_color="#FFFFFF", corner_radius=8)
+        top.pack(fill="x", padx=12, pady=8)
+
+        sim_var = ctk.BooleanVar(value=bool(self.settings.get("simulation_mode", True)))
+
+        def _toggle_sim() -> None:
+            self.settings["simulation_mode"] = bool(sim_var.get())
+
+        sim_switch = ctk.CTkSwitch(top, text="Simulation Mode", variable=sim_var, command=_toggle_sim)
+        sim_switch.pack(side="left", padx=12, pady=8)
+        ToolTip(
+            sim_switch,
+            "Toggle offline simulation mode (uses mock PSU, WT meter, and GP10 thermal model; adds [SIM]_ prefix to outputs).",
+        )
+
+        timer_lbl = ctk.CTkLabel(
+            top,
+            text="Elapsed: 00:00:00",
+            font=("Consolas", 13, "bold"),
+            fg_color="#EFF6FF",
+            text_color="#1D4ED8",
+            corner_radius=12,
+            padx=12,
+            pady=4,
+        )
+        timer_lbl.pack(side="left", padx=(8, 4), pady=8)
+
+        pill_frame = ctk.CTkFrame(top, fg_color="transparent")
+        pill_frame.pack(side="right", padx=8, pady=6)
+
+        psu_pill = ctk.CTkLabel(pill_frame, text=f"● {self.equipment_labels['psu']}", fg_color="#F3F4F6", corner_radius=12, padx=10, pady=4)
+        wt_pill = ctk.CTkLabel(pill_frame, text=f"● {self.equipment_labels['meter']}", fg_color="#F3F4F6", corner_radius=12, padx=10, pady=4)
+        gp_pill = ctk.CTkLabel(pill_frame, text=f"● {self.equipment_labels['logger']}", fg_color="#F3F4F6", corner_radius=12, padx=10, pady=4)
+        psu_pill.pack(side="left", padx=4)
+        wt_pill.pack(side="left", padx=4)
+        gp_pill.pack(side="left", padx=4)
+
+        def _on_connect() -> None:
+            try:
+                labels = self.connect_equipment()
+                psu_pill.configure(text=f"● {labels['psu']}", text_color="#15803D")
+                wt_pill.configure(text=f"● {labels['meter']}", text_color="#15803D")
+                gp_pill.configure(text=f"● {labels['logger']}", text_color="#15803D")
+            except Exception as exc:
+                self.log_event("ERROR", f"Connection error: {exc}")
+                messagebox.showerror("Connection Error", str(exc))
+
+        def _open_settings() -> None:
+            dlg = ctk.CTkToplevel(root)
+            dlg.title("Settings & Test Configuration")
+            dlg.geometry("760x540")
+            dlg.grab_set()
+
+            ctrl = SettingsDialogController(self.settings, on_save=lambda s: save_settings(s))
+            uut = self.settings["uut"]
+            psu_c = self.settings["psu"]
+            wt_c = self.settings["power_meter"]
+            gp_c = self.settings["logger_gp10"]
+
+            grid = ctk.CTkFrame(dlg, fg_color="transparent")
+            grid.pack(fill="both", expand=True, padx=14, pady=12)
+
+            entries: Dict[str, ctk.StringVar] = {}
+            fields = [
+                ("UUT Part / Model", "part_model", uut.get("part_model", "")),
+                ("Sample ID", "sample_id", uut.get("sample_id", "")),
+                ("Operator", "operator", uut.get("operator", "")),
+                ("Series Resistor (Ω) [None (Direct) if unused]", "series_resistor", uut.get("series_resistor", "None (Direct)")),
+                ("PSU Model (AUTO / E3648A / E3633A)", "psu_model", psu_c.get("model_preference", "AUTO")),
+                ("PSU GPIB Address", "psu_addr", psu_c.get("visa_address", "GPIB0::5")),
+                ("PSU Voltage Range (LOW_8V / HIGH_20V)", "psu_range", psu_c.get("voltage_range", "HIGH_20V")),
+                ("WT Meter GPIB Address", "wt_addr", wt_c.get("visa_address", "GPIB0::1")),
+                ("GP10 IP Address", "gp_ip", gp_c.get("ip_address", "192.168.1.50")),
+                ("GP10 Port (34434 ASCII / 502 Modbus)", "gp_port", str(gp_c.get("port", 34434))),
+                ("GP10 Lead TC Channel", "gp_lead", gp_c.get("lead_channel", "0004")),
+                ("GP10 Ambient TC Channel", "gp_amb", gp_c.get("ambient_channel", "0005")),
+                ("Simulation Speed Scale (1x / 10x / 30x)", "sim_scale", str(self.settings.get("sim_time_scale", 10.0))),
+            ]
+
+            for i, (label_txt, key, val) in enumerate(fields):
+                r, c = divmod(i, 2)
+                var = ctk.StringVar(value=str(val))
+                entries[key] = var
+                cell = ctk.CTkFrame(grid, fg_color="transparent")
+                cell.grid(row=r, column=c, sticky="ew", padx=8, pady=4)
+                ctk.CTkLabel(cell, text=label_txt, anchor="w").pack(fill="x")
+                ctk.CTkEntry(cell, textvariable=var).pack(fill="x")
+            grid.grid_columnconfigure(0, weight=1)
+            grid.grid_columnconfigure(1, weight=1)
+
+            def _save_and_close() -> None:
+                try:
+                    sim_scale = float(entries["sim_scale"].get() or 10.0)
+                    gp_port = int(entries["gp_port"].get() or 34434)
+                except ValueError as exc:
+                    messagebox.showerror("Invalid Input", f"Please enter valid numeric values.\n{exc}")
+                    return
+                ctrl.apply_updates({
+                    "sim_time_scale": sim_scale,
+                    "uut": {
+                        "part_model": entries["part_model"].get().strip(),
+                        "sample_id": entries["sample_id"].get().strip(),
+                        "operator": entries["operator"].get().strip(),
+                        "series_resistor": entries["series_resistor"].get().strip() or "None (Direct)",
+                    },
+                    "psu": {
+                        "model_preference": entries["psu_model"].get().strip() or "AUTO",
+                        "visa_address": entries["psu_addr"].get().strip(),
+                        "voltage_range": entries["psu_range"].get().strip() or "HIGH_20V",
+                    },
+                    "power_meter": {"visa_address": entries["wt_addr"].get().strip()},
+                    "logger_gp10": {
+                        "ip_address": entries["gp_ip"].get().strip(),
+                        "port": gp_port,
+                        "lead_channel": entries["gp_lead"].get().strip(),
+                        "ambient_channel": entries["gp_amb"].get().strip(),
+                    },
+                })
+                dlg.destroy()
+
+            btn_bar = ctk.CTkFrame(dlg, fg_color="transparent")
+            btn_bar.pack(fill="x", padx=14, pady=(0, 12))
+            btn_scan_gpib = ctk.CTkButton(
+                btn_bar,
+                text="Scan GPIB",
+                width=100,
+                command=lambda: messagebox.showinfo("VISA Resources", "\n".join(ctrl.scan_gpib_resources()) or "No VISA resources found"),
+            )
+            btn_scan_gpib.pack(side="left", padx=4)
+            ToolTip(btn_scan_gpib, "Scan connected PyVISA / GPIB instruments and display detected addresses.")
+
+            btn_test_gp10 = ctk.CTkButton(
+                btn_bar,
+                text="Test GP10",
+                width=100,
+                command=lambda: messagebox.showinfo(
+                    "GP10 TCP Test",
+                    "Connected OK" if ctrl.test_gp10_tcp(entries["gp_ip"].get(), int(entries["gp_port"].get() or 34434)) else "Connection Refused / Timeout",
+                ),
+            )
+            btn_test_gp10.pack(side="left", padx=4)
+            ToolTip(btn_test_gp10, "Test TCP LAN connectivity to the configured Yokogawa GP10 IP address and port.")
+
+            btn_save_close = ctk.CTkButton(btn_bar, text="Save & Close", fg_color="#2563EB", command=_save_and_close)
+            btn_save_close.pack(side="right", padx=4)
+            ToolTip(btn_save_close, "Save all configuration changes to config/settings.json and close this dialog.")
+
+        btn_connect = ctk.CTkButton(pill_frame, text="Connect", width=85, command=_on_connect)
+        btn_connect.pack(side="left", padx=4)
+        ToolTip(btn_connect, "Connect to PSU, Yokogawa WT power meter, and GP10 datalogger, and verify hardware identities.")
+
+        btn_settings = ctk.CTkButton(pill_frame, text="Settings", width=85, fg_color="#64748B", command=_open_settings)
+        btn_settings.pack(side="left", padx=4)
+        ToolTip(btn_settings, "Open UUT metadata, GPIB/LAN addresses, stability criteria, noise filter, and simulation speed settings.")
+
+        # --- Main Body ---
+        body = ctk.CTkFrame(root, fg_color="#F8FAFC")
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        left = ctk.CTkFrame(body, width=250, fg_color="#FFFFFF", corner_radius=8)
+        left.pack(side="left", fill="y", padx=(0, 10), pady=4)
+        left.pack_propagate(False)
+
+        uut_cfg = self.settings.get("uut", {})
+        uut_type_var = ctk.StringVar(value=str(uut_cfg.get("uut_type", "Zener Diode")))
+        rated_p_var = ctk.StringVar(value=str(uut_cfg.get("rated_power_w", 2.0)))
+        step_size_var = ctk.StringVar(value=str(uut_cfg.get("step_size_w", 0.25)))
+        stop_temp_var = ctk.StringVar(value=str(uut_cfg.get("cutoff_temp_c", 130.0)))
+
+        def _on_uut_type_change(selected_type: str) -> None:
+            self.settings["uut"]["uut_type"] = selected_type
+            self.settings["uut"]["series_resistor"] = SettingsDialogController.smart_default_resistor(selected_type)
+            try:
+                save_settings(self.settings)
+            except Exception:
+                pass
+
+        ctk.CTkLabel(left, text="UUT & TEST CONFIGURATION", font=("Segoe UI", 12, "bold"), text_color="#64748B").pack(anchor="w", padx=14, pady=(14, 6))
+        ctk.CTkLabel(left, text="UUT Type").pack(anchor="w", padx=14, pady=(6, 2))
+        ctk.CTkComboBox(
+            left,
+            values=["Zener Diode", "Resistor", "LED", "IC / Semiconductor"],
+            variable=uut_type_var,
+            command=_on_uut_type_change,
+        ).pack(fill="x", padx=14)
+
+        for lbl_txt, var in [
+            ("Rated Power (W)", rated_p_var),
+            ("Step Size (W)", step_size_var),
+            ("Stop Temp (°C)", stop_temp_var),
+        ]:
+            ctk.CTkLabel(left, text=lbl_txt).pack(anchor="w", padx=14, pady=(10, 2))
+            ctk.CTkEntry(left, textvariable=var).pack(fill="x", padx=14)
+
+        def _on_start() -> None:
+            with self._state_lock:
+                if self._test_running:
+                    messagebox.showinfo("Test Running", "A thermal derating test is already in progress.")
+                    return
+            try:
+                self.settings["uut"]["uut_type"] = uut_type_var.get().strip()
+                self.settings["uut"]["rated_power_w"] = float(rated_p_var.get())
+                self.settings["uut"]["step_size_w"] = float(step_size_var.get())
+                self.settings["uut"]["cutoff_temp_c"] = float(stop_temp_var.get())
+                save_settings(self.settings)
+                _on_connect()
+                btn_start.configure(state="disabled")
+                self.start_test(run_in_background=True, sim_sleep_s=0.15)
+            except Exception as exc:
+                btn_start.configure(state="normal")
+                self.log_event("ERROR", f"Start error: {exc}")
+                messagebox.showerror("Start Error", str(exc))
+
+        def _on_stop() -> None:
+            with self._state_lock:
+                running = self._test_running
+            if not running or self.engine is None:
+                messagebox.showinfo("Stop Test", "No test is currently running.")
+                return
+            self.engine.pause()
+            vi_sub.configure(text="PAUSED (Awaiting Stop Confirmation)")
+            confirmed = messagebox.askyesno(
+                "Confirm Stop",
+                "Test is currently PAUSED.\n\n"
+                "Stop the test permanently and turn PSU OUTPUT OFF?\n\n"
+                "• Click YES to stop and record STOPPED_VERIFY.\n"
+                "• Click NO to resume the test.",
+            )
+            if confirmed:
+                self.stop_test()
+            else:
+                self.engine.resume()
+
+        btn_start = ctk.CTkButton(left, text="▶ START", fg_color="#16A34A", hover_color="#15803D", height=38, command=_on_start)
+        btn_start.pack(fill="x", padx=14, pady=(20, 8))
+        ToolTip(btn_start, "Start automated thermal derating test from 0.5x Rated Power using Pure Constant Power control.")
+
+        btn_stop = ctk.CTkButton(left, text="■ STOP", fg_color="#DC2626", hover_color="#B91C1C", height=38, command=_on_stop)
+        btn_stop.pack(fill="x", padx=14, pady=4)
+        ToolTip(btn_stop, "Pause the running test and prompt to either safely stop (PSU OUTPUT OFF + STOPPED_VERIFY) or resume.")
+
+        # --- Right Panel: 4 Readout Cards + 3 Tabs ---
+        right = ctk.CTkFrame(body, fg_color="#F8FAFC")
+        right.pack(side="left", fill="both", expand=True)
+
+        cards = ctk.CTkFrame(right, fg_color="transparent")
+        cards.pack(fill="x", pady=4)
+
+        def _make_card(title: str, init_val: str, sub: str = "") -> tuple[ctk.CTkFrame, ctk.CTkLabel, ctk.CTkLabel]:
+            f = ctk.CTkFrame(cards, fg_color="#FFFFFF", corner_radius=10, border_width=1, border_color="#E2E8F0")
+            f.pack(side="left", fill="both", expand=True, padx=5, pady=2)
+            ctk.CTkLabel(f, text=title, text_color="#64748B", font=("Segoe UI", 12)).pack(anchor="w", padx=14, pady=(10, 2))
+            v_lbl = ctk.CTkLabel(f, text=init_val, font=("Segoe UI", 24, "bold"), text_color="#0F172A")
+            v_lbl.pack(anchor="w", padx=14)
+            s_lbl = ctk.CTkLabel(f, text=sub, text_color="#16A34A", font=("Segoe UI", 11))
+            s_lbl.pack(anchor="w", padx=14, pady=(2, 10))
+            return f, v_lbl, s_lbl
+
+        lead_box, lead_val, lead_sub = _make_card("Lead Temp", "-- °C", "Normal")
+        _, amb_val, _ = _make_card("Ambient", "-- °C", "Target 24 ± 5 °C")
+        _, pwr_val, pwr_sub = _make_card("Power", "-- W", "Pure Constant Power")
+        _, vi_val, vi_sub = _make_card("Voltage & Current", "-- V | -- A", "Waiting")
+
+        tabs = ctk.CTkTabview(right, fg_color="#FFFFFF")
+        tabs.pack(fill="both", expand=True, pady=(6, 4))
+        tab_graph = tabs.add("Graph")
+        tab_data = tabs.add("Data / CSV")
+        tab_report = tabs.add("Report Preview")
+
+        # Tab 1: Graph (upper ~70%) + System Log (lower ~30%)
+        tab_graph.grid_columnconfigure(0, weight=1)
+        tab_graph.grid_rowconfigure(0, weight=7)
+        tab_graph.grid_rowconfigure(1, weight=3)
+
+        graph_frame = ctk.CTkFrame(tab_graph, fg_color="transparent")
+        graph_frame.grid(row=0, column=0, sticky="nsew", padx=6, pady=(4, 2))
+
+        fig = Figure(figsize=(8.5, 3.6), dpi=96)
+        ax = fig.add_subplot(111)
+        ax.set_title("Lead Temperature (°C) over Time (Filtered)")
+        ax.set_xlabel("Time (min)")
+        ax.set_ylabel("Temperature (°C)")
+        ax.grid(True, linestyle=":", alpha=0.6)
+        canvas = FigureCanvasTkAgg(fig, master=graph_frame)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        log_panel = ctk.CTkFrame(tab_graph, fg_color="#F8FAFC", corner_radius=8, border_width=1, border_color="#E2E8F0")
+        log_panel.grid(row=1, column=0, sticky="nsew", padx=6, pady=(4, 6))
+
+        log_bar = ctk.CTkFrame(log_panel, fg_color="transparent")
+        log_bar.pack(fill="x", padx=8, pady=(4, 2))
+        ctk.CTkLabel(log_bar, text="System Log", font=("Segoe UI", 12, "bold"), text_color="#334155").pack(side="left")
+
+        log_box = ctk.CTkTextbox(log_panel, font=("Consolas", 10.5), height=110)
+        log_box.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        log_box.configure(state="disabled")
+
+        def _clear_log() -> None:
+            log_box.configure(state="normal")
+            log_box.delete("1.0", "end")
+            log_box.configure(state="disabled")
+
+        def _copy_log() -> None:
+            content = log_box.get("1.0", "end").strip()
+            root.clipboard_clear()
+            root.clipboard_append(content)
+            messagebox.showinfo("System Log", "System log copied to clipboard.")
+
+        btn_copy_log = ctk.CTkButton(log_bar, text="Copy Log", width=85, height=24, fg_color="#2563EB", command=_copy_log)
+        btn_copy_log.pack(side="right", padx=3)
+        ToolTip(btn_copy_log, "Copy the entire System Log to the clipboard for troubleshooting.")
+
+        btn_clear_log = ctk.CTkButton(log_bar, text="Clear Log", width=85, height=24, fg_color="#64748B", command=_clear_log)
+        btn_clear_log.pack(side="right", padx=3)
+        ToolTip(btn_clear_log, "Clear all entries from the on-screen System Log.")
+
+        # Tab 2: Data / CSV
+        data_bar = ctk.CTkFrame(tab_data, fg_color="transparent")
+        data_bar.pack(fill="x", padx=8, pady=6)
+        ctk.CTkLabel(data_bar, text="Stabilized Steps Summary (1 Max Reading / Step + Final Verification)", font=("Segoe UI", 13, "bold")).pack(side="left")
+
+        def _get_export_helper(meta_snap: Dict[str, str]) -> ReportExporter:
+            if self.exporter is not None and not self.loaded_past_csv_name:
+                return self.exporter
+            exp_settings = json.loads(json.dumps(self.settings))
+            if meta_snap:
+                if "UUT Type" in meta_snap:
+                    exp_settings["uut"]["uut_type"] = meta_snap["UUT Type"]
+                if "UUT Part / Model" in meta_snap:
+                    exp_settings["uut"]["part_model"] = meta_snap["UUT Part / Model"]
+                if "Sample ID" in meta_snap:
+                    exp_settings["uut"]["sample_id"] = meta_snap["Sample ID"]
+                if "Operator" in meta_snap:
+                    exp_settings["uut"]["operator"] = meta_snap["Operator"]
+                if "Series Resistor" in meta_snap:
+                    exp_settings["uut"]["series_resistor"] = meta_snap["Series Resistor"].replace(" Ohm", "")
+                if "Mode" in meta_snap:
+                    exp_settings["simulation_mode"] = meta_snap["Mode"].upper() == "SIMULATION"
+            eq_info = {
+                "psu": meta_snap.get("PSU", self.equipment_labels["psu"]),
+                "meter": meta_snap.get("Power Meter", self.equipment_labels["meter"]),
+                "logger": meta_snap.get("Data Logger", self.equipment_labels["logger"]),
+            }
+            return ReportExporter(settings=exp_settings, equipment_info=eq_info)
+
+        def _export_csv_dialog() -> None:
+            with self._state_lock:
+                records_snap = list(self.step_records)
+                stop_reason_snap = self.last_stop_reason
+                meta_snap = dict(self.loaded_past_metadata)
+                dur_snap = meta_snap.get("Test Duration", self.last_duration_formatted)
+            if not records_snap:
+                messagebox.showinfo("Export CSV", "No step records available to export.")
+                return
+            p = filedialog.asksaveasfilename(
+                initialdir=str(self.reports_dir),
+                defaultextension=".csv",
+                filetypes=[("CSV", "*.csv")],
+            )
+            if p:
+                exp = _get_export_helper(meta_snap)
+                exp.write_summary_csv(
+                    records_snap,
+                    stop_reason=stop_reason_snap,
+                    target_path=Path(p),
+                    duration_formatted=dur_snap,
+                )
+                self.log_event("INFO", f"Exported Summary CSV: {p}")
+                messagebox.showinfo("Export CSV", f"Saved to {p}")
+
+        def _export_xlsx_dialog() -> None:
+            with self._state_lock:
+                records_snap = list(self.step_records)
+                meta_snap = dict(self.loaded_past_metadata)
+                dur_snap = meta_snap.get("Test Duration", self.last_duration_formatted)
+            if not records_snap:
+                messagebox.showinfo("Export Excel", "No step records available to export.")
+                return
+            p = filedialog.asksaveasfilename(
+                initialdir=str(self.reports_dir),
+                defaultextension=".xlsx",
+                filetypes=[("Excel", "*.xlsx")],
+            )
+            if p:
+                exp = _get_export_helper(meta_snap)
+                exp.export_excel(records_snap, target_path=Path(p), duration_formatted=dur_snap)
+                self.log_event("INFO", f"Exported Excel Report: {p}")
+                messagebox.showinfo("Export Excel", f"Saved to {p}")
+
+        btn_export_xlsx = ctk.CTkButton(data_bar, text="Export Excel", width=110, command=_export_xlsx_dialog)
+        btn_export_xlsx.pack(side="right", padx=4)
+        ToolTip(btn_export_xlsx, "Export the test summary table and metadata to a formatted Excel (.xlsx) workbook.")
+
+        btn_export_csv = ctk.CTkButton(data_bar, text="Export CSV", width=110, command=_export_csv_dialog)
+        btn_export_csv.pack(side="right", padx=4)
+        ToolTip(btn_export_csv, "Save the current stabilized steps summary and verification row to a chosen CSV file.")
+
+        cols = ("Step", "Target P (W)", "V (V)", "I (A)", "P (W)", "Max Lead (°C)", "Amb (°C)", "ΔT (°C)", "Rth (°C/W)", "Type")
+        tree = ttk.Treeview(tab_data, columns=cols, show="headings", height=12)
+        for col in cols:
+            tree.heading(col, text=col)
+            tree.column(col, width=92, anchor="center")
+        tree.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        # Tab 3: Report Preview (Past Test Viewer & Report Re-Exporter)
+        rep_bar = ctk.CTkFrame(tab_report, fg_color="transparent")
+        rep_bar.pack(fill="x", padx=8, pady=6)
+        rep_info = ctk.CTkLabel(rep_bar, text="Built-in Report Dashboard (No Excel Required)", font=("Segoe UI", 13, "bold"))
+        rep_info.pack(side="left")
+
+        past_banner = ctk.CTkLabel(
+            tab_report,
+            text="",
+            fg_color="#EFF6FF",
+            text_color="#1D4ED8",
+            corner_radius=6,
+            padx=10,
+            pady=4,
+            anchor="w",
+        )
+
+        rep_content = ctk.CTkFrame(tab_report, fg_color="transparent")
+        rep_content.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+
+        rep_summary_box = ctk.CTkTextbox(rep_content, height=150)
+        rep_summary_box.pack(fill="x", pady=(0, 6))
+
+        rep_fig = Figure(figsize=(8.5, 2.8), dpi=96)
+        rep_ax_dt = rep_fig.add_subplot(121)
+        rep_ax_rth = rep_fig.add_subplot(122)
+        rep_fig.subplots_adjust(wspace=0.28, bottom=0.2, top=0.86)
+        rep_canvas = FigureCanvasTkAgg(rep_fig, master=rep_content)
+        rep_canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        def _open_past_csv() -> None:
+            p = filedialog.askopenfilename(
+                title="Open Past Summary CSV (*summary*.csv)",
+                initialdir=str(self.reports_dir),
+                filetypes=[("Summary CSV", "*.csv")],
+            )
+            if not p:
+                return
+            csv_path = Path(p)
+            try:
+                loaded, meta = ReportExporter.load_summary_csv_with_metadata(csv_path)
+            except ValueError as exc:
+                self.log_event("WARN", f"Invalid CSV selected ({csv_path.name}): {exc}")
+                messagebox.showwarning("Invalid Summary CSV", str(exc))
+                return
+            except Exception as exc:
+                self.log_event("ERROR", f"Failed to open CSV ({csv_path.name}): {exc}")
+                messagebox.showerror("Open Past CSV Error", str(exc))
+                return
+
+            stop_reason_loaded = meta.get("Stop Reason", "Loaded from Past CSV")
+            dur_loaded = meta.get("Test Duration", "00:00:00")
+            with self._state_lock:
+                self.step_records = loaded
+                self.step_rows = [r.to_dict() for r in loaded]
+                self.last_stop_reason = stop_reason_loaded
+                self.last_duration_formatted = dur_loaded
+                self.loaded_past_csv_name = csv_path.name
+                self.loaded_past_metadata = meta
+                self._force_table_refresh = False
+
+            _refresh_tables_and_report(loaded, stop_reason_loaded, meta, csv_path.name)
+            self.log_event("INFO", f"Loaded Past Summary CSV: {csv_path} ({len(loaded)} rows)")
+            messagebox.showinfo(
+                "Past Report Loaded",
+                f"Loaded {len(loaded)} step records from:\n{csv_path.name}\n\n"
+                "Data / CSV and Report Preview tabs have been updated.",
+            )
+
+        def _save_html_report() -> None:
+            with self._state_lock:
+                records_snap = list(self.step_records)
+                stop_reason_snap = self.last_stop_reason
+                meta_snap = dict(self.loaded_past_metadata)
+                dur_snap = meta_snap.get("Test Duration", self.last_duration_formatted)
+            if not records_snap:
+                messagebox.showinfo("Save HTML Report", "No step records available to export.")
+                return
+            exp = _get_export_helper(meta_snap)
+            p = filedialog.asksaveasfilename(
+                initialdir=str(self.reports_dir),
+                defaultextension=".html",
+                filetypes=[("HTML Report", "*.html")],
+            )
+            if p:
+                exp.export_html_report(
+                    records_snap,
+                    stop_reason=stop_reason_snap,
+                    target_path=Path(p),
+                    duration_formatted=dur_snap,
+                )
+                self.log_event("INFO", f"Saved HTML Report: {p}")
+                messagebox.showinfo("Report Saved", f"HTML report saved to {p}")
+
+        btn_save_html = ctk.CTkButton(rep_bar, text="Save HTML Report", width=155, fg_color="#2563EB", command=_save_html_report)
+        btn_save_html.pack(side="right", padx=6)
+        ToolTip(btn_save_html, "Generate a standalone HTML report with KPI cards and summary table (no Excel required).")
+
+        btn_open_past = ctk.CTkButton(rep_bar, text="Open Past CSV", width=130, fg_color="#64748B", command=_open_past_csv)
+        btn_open_past.pack(side="right", padx=4)
+        ToolTip(btn_open_past, "Load a previously saved Summary CSV (*summary*.csv) to inspect KPIs, charts, and re-export reports.")
+
+        # --- Minimal Footer: Open Raw Folder Shortcut ---
+        footer = ctk.CTkFrame(root, fg_color="#FFFFFF", corner_radius=8)
+        footer.pack(fill="x", padx=12, pady=(0, 8))
+        btn_open_raw = ctk.CTkButton(footer, text="Open Raw Folder", width=135, fg_color="#475569", command=self.open_raw_folder)
+        btn_open_raw.pack(side="right", padx=10, pady=6)
+        ToolTip(btn_open_raw, "Open the logs/ folder in Windows File Explorer to access 1 Hz raw CSV backup files.")
+
+        def _refresh_tables_and_report(
+            records_snap: List[StepSummaryRecord],
+            stop_reason_snap: str,
+            meta_snap: Optional[Dict[str, str]] = None,
+            past_filename: Optional[str] = None,
+        ) -> None:
+            meta = meta_snap or {}
+            if past_filename:
+                past_banner.configure(text=f"Loaded Past Report: {past_filename}")
+                past_banner.pack(fill="x", padx=8, pady=(0, 4), before=rep_content)
+            else:
+                past_banner.pack_forget()
+
+            for item in tree.get_children():
+                tree.delete(item)
+            for rec in records_snap:
+                d = rec.to_dict()
+                tree.insert("", "end", values=(
+                    d["step"], f"{d['target_power_w']:.2f}", f"{d['voltage_v']:.3f}", f"{d['current_a']:.4f}",
+                    f"{d['power_w']:.3f}", f"{d['max_lead_c']:.1f}", f"{d['ambient_c']:.1f}",
+                    f"{d['delta_t_c']:.1f}", d["rth_c_per_w"], d["record_type"]
+                ))
+            stable = [r for r in records_snap if r.record_type == "STABLE"]
+            rths = [r.rth_c_per_w for r in stable if r.rth_c_per_w is not None]
+            avg_rth = f"{sum(rths)/len(rths):.2f} °C/W" if rths else "-"
+            peak_lead = f"{max((r.max_lead_c for r in records_snap), default=0.0):.1f} °C" if records_snap else "-"
+            max_pwr = f"{max((r.power_w for r in records_snap), default=0.0):.3f} W" if records_snap else "-"
+
+            uut_type_txt = meta.get("UUT Type", self.settings["uut"].get("uut_type", ""))
+            part_txt = meta.get("UUT Part / Model", self.settings["uut"].get("part_model", ""))
+            sample_txt = meta.get("Sample ID", self.settings["uut"].get("sample_id", ""))
+            op_txt = meta.get("Operator", self.settings["uut"].get("operator", ""))
+            psu_txt = meta.get("PSU", self.equipment_labels["psu"])
+            meter_txt = meta.get("Power Meter", self.equipment_labels["meter"])
+            logger_txt = meta.get("Data Logger", self.equipment_labels["logger"])
+            mode_txt = meta.get("Mode", "SIMULATION" if self.settings.get("simulation_mode", True) else "LIVE")
+            dur_txt = meta.get("Test Duration", self.last_duration_formatted or "-")
+
+            rep_summary_box.delete("1.0", "end")
+            rep_summary_box.insert(
+                "end",
+                f"UUT: {uut_type_txt} ({part_txt}) | Sample ID: {sample_txt} | Operator: {op_txt} | Mode: {mode_txt}\n"
+                f"PSU: {psu_txt} | Meter: {meter_txt} | Logger: {logger_txt}\n"
+                f"KPIs -> Stable Steps: {len(stable)} | Avg Rth: {avg_rth} | Peak Lead: {peak_lead} | Max Power: {max_pwr} | Test Duration: {dur_txt} | Status: {stop_reason_snap or 'Running'}\n\n"
+            )
+            for rec in records_snap:
+                d = rec.to_dict()
+                rep_summary_box.insert(
+                    "end",
+                    f"Step {d['step']} [{d['record_type']}]: Target {d['target_power_w']:.2f}W | "
+                    f"{d['voltage_v']:.3f}V, {d['current_a']:.4f}A, {d['power_w']:.3f}W | "
+                    f"Max Lead {d['max_lead_c']:.1f}°C | ΔT {d['delta_t_c']:.1f}°C | Rth {d['rth_c_per_w']} °C/W\n"
+                )
+
+            # Update Report Preview visual charts: ΔT vs P and Rth per Step
+            rep_ax_dt.clear()
+            rep_ax_rth.clear()
+            if records_snap:
+                p_vals = [r.power_w for r in records_snap]
+                dt_vals = [r.delta_t_c for r in records_snap]
+                rep_ax_dt.plot(p_vals, dt_vals, "o-", color="#2563EB", linewidth=1.8)
+                rep_ax_dt.set_title("ΔT vs Measured Power")
+                rep_ax_dt.set_xlabel("Measured Power (W)")
+                rep_ax_dt.set_ylabel("ΔT (°C)")
+                rep_ax_dt.grid(True, linestyle=":", alpha=0.6)
+
+                rth_steps = [f"S{r.step}" for r in records_snap if r.rth_c_per_w is not None]
+                rth_nums = [r.rth_c_per_w for r in records_snap if r.rth_c_per_w is not None]
+                if rth_steps:
+                    x_pos = list(range(len(rth_steps)))
+                    rep_ax_rth.bar(x_pos, rth_nums, width=0.45, color="#0EA5E9")
+                    rep_ax_rth.set_xticks(x_pos)
+                    rep_ax_rth.set_xticklabels(rth_steps)
+                    if len(rth_steps) <= 2:
+                        rep_ax_rth.set_xlim(-0.8, max(1.8, len(rth_steps) - 0.2))
+                rep_ax_rth.set_title("Rth per Step")
+                rep_ax_rth.set_xlabel("Step")
+                rep_ax_rth.set_ylabel("Rth (°C/W)")
+                rep_ax_rth.grid(True, axis="y", linestyle=":", alpha=0.6)
+            rep_canvas.draw_idle()
+
+        def _poll_ui() -> None:
+            # Drain real-time system log queue
+            new_logs: List[str] = []
+            while True:
+                try:
+                    new_logs.append(self._log_queue.get_nowait())
+                except queue.Empty:
+                    break
+            if new_logs:
+                log_box.configure(state="normal")
+                log_box.insert("end", "\n".join(new_logs) + "\n")
+                log_box.see("end")
+                log_box.configure(state="disabled")
+
+            with self._state_lock:
+                s = dict(self.latest_sample) if self.latest_sample else {}
+                times_snap = list(self.time_history_min)
+                temps_snap = list(self.temp_history_c)
+                records_snap = list(self.step_records)
+                stop_reason_snap = self.last_stop_reason
+                dur_locked = self.last_duration_formatted
+                is_running = self._test_running
+                meta_snap = dict(self.loaded_past_metadata)
+                past_name_snap = self.loaded_past_csv_name
+                need_refresh = self._force_table_refresh
+                self._force_table_refresh = False
+                completion_notice = self._pending_completion_notice
+                self._pending_completion_notice = None
+                tc_warning_msg = self._pending_tc_warning
+                self._pending_tc_warning = None
+                tc_warning_active = self._tc_warning_active
+
+            if is_running and self.engine is not None:
+                live_dur = format_duration_hms(self.engine.get_elapsed_duration_s())
+                if self.engine.is_paused():
+                    timer_lbl.configure(text=f"Elapsed: {live_dur} (PAUSED)", fg_color="#FEF3C7", text_color="#B45309")
+                else:
+                    timer_lbl.configure(text=f"Elapsed: {live_dur}", fg_color="#EFF6FF", text_color="#1D4ED8")
+            else:
+                timer_lbl.configure(text=f"Elapsed: {dur_locked}", fg_color="#F1F5F9", text_color="#334155")
+                btn_start.configure(state="normal")
+
+            if s:
+                lead_val.configure(text=f"{s.get('lead_filtered_c', '--')} °C")
+                if tc_warning_active:
+                    lead_box.configure(border_color="#DC2626", fg_color="#FEF2F2")
+                    lead_sub.configure(text="TC DETACHED? (Paused)", text_color="#DC2626")
+                elif s.get("warning_100c"):
+                    lead_box.configure(border_color="#F59E0B", fg_color="#FFFBEB")
+                    lead_sub.configure(text="WARNING ≥ 100°C", text_color="#D97706")
+                else:
+                    lead_box.configure(border_color="#E2E8F0", fg_color="#FFFFFF")
+                    lead_sub.configure(text="Normal", text_color="#16A34A")
+                amb_val.configure(text=f"{s.get('ambient_c', '--')} °C")
+                pwr_val.configure(text=f"{s.get('power_w', '--')} W")
+                pwr_sub.configure(text=f"Pure Constant Power • Target {s.get('target_power_w', '--')} W")
+                vi_val.configure(text=f"{s.get('voltage_v', '--')} V | {s.get('current_a', '--')} A")
+                if self.engine is not None and self.engine.is_paused():
+                    vi_sub.configure(text="PAUSED (Awaiting Stop Confirmation)")
+                else:
+                    vi_sub.configure(text=f"Step {s.get('step', '-')} • {s.get('status', '')}")
+
+            if times_snap:
+                ax.clear()
+                ax.plot(times_snap, temps_snap, color="#2563EB", linewidth=2)
+                ax.axhline(self.settings["uut"].get("warning_temp_c", 100.0), color="#F59E0B", linestyle="--", label="100 °C Warning")
+                ax.axhline(self.settings["uut"].get("cutoff_temp_c", 130.0), color="#EF4444", linestyle="--", label="130 °C Cutoff")
+
+                x_span = max(times_snap[-1] - times_snap[0], 1e-3)
+                placed_pts: List[tuple[float, float]] = []
+                for idx, rec in enumerate(records_snap):
+                    x_min = rec.elapsed_s / 60.0
+                    y_val = rec.max_lead_c
+                    ax.plot(x_min, y_val, "o", color="#2563EB")
+
+                    # Stagger annotation vertical offset if close to previous step markers
+                    close_count = sum(
+                        1 for px, py in placed_pts
+                        if abs(x_min - px) < 0.18 * x_span and abs(y_val - py) < 18.0
+                    )
+                    if close_count == 0:
+                        y_off = 12 if idx % 2 == 0 else -18
+                    else:
+                        y_off = (12 + 16 * close_count) if idx % 2 == 0 else -(18 + 16 * close_count)
+                    placed_pts.append((x_min, y_val))
+
+                    ax.annotate(
+                        f"S{rec.step}: {rec.power_w:.2f}W ({rec.voltage_v:.2f}V, {rec.current_a:.2f}A) • {rec.max_lead_c:.1f}°C",
+                        (x_min, y_val),
+                        textcoords="offset points",
+                        xytext=(0, y_off),
+                        ha="center",
+                        fontsize=7.5,
+                        bbox={"boxstyle": "round,pad=0.2", "fc": "#FFFFFF", "ec": "#CBD5E1", "alpha": 0.9},
+                        arrowprops={"arrowstyle": "-", "color": "#94A3B8", "lw": 0.8},
+                    )
+                ax.set_title("Lead Temperature (°C) over Time (Filtered)")
+                ax.set_xlabel("Time (min)")
+                ax.set_ylabel("Temperature (°C)")
+                ax.grid(True, linestyle=":", alpha=0.6)
+                ax.legend(loc="upper left", fontsize=8)
+                canvas.draw_idle()
+
+            if need_refresh:
+                _refresh_tables_and_report(records_snap, stop_reason_snap, meta_snap, past_name_snap)
+
+            if tc_warning_msg:
+                def _show_tc_modal(reason_text: str) -> None:
+                    modal = ctk.CTkToplevel(root)
+                    modal.title("Thermocouple Detachment Suspected")
+                    modal.geometry("500x240")
+                    modal.grab_set()
+
+                    ctk.CTkLabel(
+                        modal,
+                        text="Thermocouple Anomaly Detected — Test PAUSED",
+                        font=("Segoe UI", 14, "bold"),
+                        text_color="#DC2626",
+                    ).pack(anchor="w", padx=18, pady=(16, 6))
+
+                    ctk.CTkLabel(
+                        modal,
+                        text=(
+                            f"Reason: {reason_text}\n\n"
+                            "Inspect the lead thermocouple attachment on the UUT.\n"
+                            "Choose Proceed if this was a false/transient signal, or Stop Test to turn PSU OUTPUT OFF."
+                        ),
+                        justify="left",
+                        wraplength=460,
+                        text_color="#334155",
+                    ).pack(fill="x", padx=18, pady=(0, 16))
+
+                    btn_row = ctk.CTkFrame(modal, fg_color="transparent")
+                    btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+                    def _on_proceed() -> None:
+                        with self._state_lock:
+                            self._tc_warning_active = False
+                        lead_box.configure(border_color="#E2E8F0", fg_color="#FFFFFF")
+                        lead_sub.configure(text="Normal", text_color="#16A34A")
+                        if self.engine is not None:
+                            self.engine.acknowledge_tc_warning()
+                        modal.destroy()
+
+                    def _on_stop_tc() -> None:
+                        with self._state_lock:
+                            self._tc_warning_active = False
+                        if self.engine is not None:
+                            self.engine.request_stop(record_type="TC_FAULT_VERIFY")
+                        modal.destroy()
+
+                    btn_proceed = ctk.CTkButton(
+                        btn_row,
+                        text="Proceed (Resume Test)",
+                        fg_color="#16A34A",
+                        hover_color="#15803D",
+                        command=_on_proceed,
+                    )
+                    btn_proceed.pack(side="left", expand=True, fill="x", padx=(0, 6))
+                    ToolTip(
+                        btn_proceed,
+                        "Ignore this TC warning, apply a 20 s grace period, and resume the test from the paused state.",
+                    )
+
+                    btn_stop_tc = ctk.CTkButton(
+                        btn_row,
+                        text="Stop Test (OUTPUT OFF)",
+                        fg_color="#DC2626",
+                        hover_color="#B91C1C",
+                        command=_on_stop_tc,
+                    )
+                    btn_stop_tc.pack(side="right", expand=True, fill="x", padx=(6, 0))
+                    ToolTip(
+                        btn_stop_tc,
+                        "Immediately turn PSU OUTPUT OFF, record TC_FAULT_VERIFY, and save the final summary CSV.",
+                    )
+
+                _show_tc_modal(tc_warning_msg)
+
+            if completion_notice:
+                kind, title, body = completion_notice
+                if kind == "error":
+                    messagebox.showerror(title, body)
+                elif kind == "warning":
+                    messagebox.showwarning(title, body)
+                else:
+                    messagebox.showinfo(title, body)
+
+            root.after(500, _poll_ui)
+
+        _poll_ui()
+        root.mainloop()
+
+
+def build_app(settings: Optional[Dict[str, Any]] = None) -> ThermalDeratingApp:
+    return ThermalDeratingApp(settings=settings)

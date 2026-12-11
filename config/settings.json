@@ -1,0 +1,69 @@
+{
+  "app_name": "IECEx Thermal Derating",
+  "simulation_mode": true,
+  "sim_time_scale": 5.0,
+  "uut": {
+    "uut_type": "Zener Diode",
+    "part_model": "1N5349B",
+    "sample_id": "S-001",
+    "operator": "M. Asraf",
+    "series_resistor": "None (Direct)",
+    "rated_power_w": 2.0,
+    "start_multiplier": 0.5,
+    "step_size_w": 0.25,
+    "warning_temp_c": 100.0,
+    "cutoff_temp_c": 130.0
+  },
+  "psu": {
+    "model_preference": "AUTO",
+    "visa_address": "GPIB0::5",
+    "e3648a_channel": 1,
+    "voltage_range": "HIGH_20V",
+    "power_tolerance_pct": 1.0,
+    "step_settling_s": 0.8,
+    "poll_interval_s": 1.0
+  },
+  "power_meter": {
+    "visa_address": "GPIB0::1",
+    "auto_range": true,
+    "timeout_ms": 3000
+  },
+  "logger_gp10": {
+    "ip_address": "192.168.1.50",
+    "protocol": "ASCII",
+    "port": 34434,
+    "lead_channel": "0002",
+    "ambient_channel": "0001",
+    "timeout_s": 2.0
+  },
+  "stability": {
+    "mode": "AUTO_STABILIZE",
+    "min_hold_s": 60.0,
+    "window_s": 300.0,
+    "max_delta_t_c": 0.5,
+    "max_step_timeout_s": 1800.0,
+    "fixed_step_duration_s": 600.0
+  },
+  "filtering": {
+    "median_window": 3,
+    "moving_avg_window": 5,
+    "cutoff_debounce_count": 2
+  },
+  "safety": {
+    "tc_min_valid_c": -100.0,
+    "tc_max_valid_c": 900.0,
+    "tc_drop_min_lead_c": 45.0,
+    "tc_drop_threshold_c": 6.0,
+    "tc_drop_window_s": 5.0,
+    "tc_drop_debounce_count": 2,
+    "tc_no_response_time_s": 60.0,
+    "tc_no_response_min_power_w": 0.5,
+    "tc_no_response_min_delta_t_c": 2.0,
+    "tc_grace_period_s": 20.0
+  },
+  "output": {
+    "raw_dir": "logs",
+    "reports_dir": "reports",
+    "auto_save_per_step": true
+  }
+}
