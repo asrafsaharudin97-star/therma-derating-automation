@@ -1,2 +1,23 @@
+# Build & packaging artifacts
+dist/
+build/*.spec
+*.spec
+
+# Python cache
+__pycache__/
+
+# Runtime logs & exported reports
 /reports
+reports/
+logs/
+
+# Local pre-build smoke test workflow
+tests/smoke_test.py
+run_prebuild_check.bat
+
+# Excluded project files
 /requirements.txt
+
+# Excluded Agent files
+AGENTS.md
+agent.md

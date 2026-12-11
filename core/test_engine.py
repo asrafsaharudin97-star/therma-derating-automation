@@ -3,10 +3,28 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import math
+import socket
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
+try:
+    import pyvisa
+    _COMM_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
+        pyvisa.VisaIOError,
+        socket.timeout,
+        TimeoutError,
+        OSError,
+        ConnectionError,
+    )
+except Exception:
+    _COMM_EXCEPTIONS = (socket.timeout, TimeoutError, OSError, ConnectionError)
+
+
+class InstrumentCommError(RuntimeError):
+    """Raised when an instrument fails to respond after configured retries."""
+
+from config.app_info import DATETIME_FMT
 from .calculator import SignalFilter, compute_delta_t, compute_rth
 from .power_controller import PureConstantPowerController
 from .safety_monitor import SafetyMonitor
@@ -150,6 +168,27 @@ class TestEngine:
             except Exception:
                 pass
 
+    def _call_with_retry(
+        self,
+        label: str,
+        fn: Callable[[], Any],
+        max_retries: int = 2,
+        backoff_s: float = 0.5,
+    ) -> Any:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(max_retries + 1):
+            try:
+                return fn()
+            except _COMM_EXCEPTIONS as exc:
+                last_exc = exc
+                if attempt < max_retries:
+                    self._log(
+                        "WARN",
+                        f"{label} communication error ({exc}); retry {attempt + 1}/{max_retries} in {backoff_s:.1f} s...",
+                    )
+                    time.sleep(backoff_s)
+        raise InstrumentCommError(f"COMM_FAULT: {label} failed after {max_retries + 1} attempts ({last_exc})")
+
     def get_elapsed_duration_s(self) -> float:
         with self._timer_lock:
             if self._final_duration_s is not None:
@@ -221,7 +260,7 @@ class TestEngine:
             self._pause_started_mono = None
             self._paused_accum_s = 0.0
             self._final_duration_s = None
-            self._start_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._start_timestamp = datetime.now().strftime(DATETIME_FMT)
             self._end_timestamp = ""
         self.records.clear()
         self.lead_filter.reset()
@@ -239,16 +278,21 @@ class TestEngine:
         warning_logged = False
         last_measured_p = 0.0
         last_lead_c = 25.0
+        finalized = False
 
-        self.psu.safe_reset()
-        self.psu.output_on()
-        self._log(
-            "INFO",
-            f"Test started: Start P = {start_power_w:.2f} W, Step = {self.step_size_w:.2f} W, "
-            f"Warning = {self.warning_temp_c:.1f} C, Cutoff = {self.cutoff_temp_c:.1f} C",
-        )
+        def _finish_once(reason: str) -> Dict[str, Any]:
+            nonlocal finalized
+            finalized = True
+            return self._finalize(reason, warning_triggered)
 
         try:
+            self.psu.safe_reset()
+            self.psu.output_on()
+            self._log(
+                "INFO",
+                f"Test started: Start P = {start_power_w:.2f} W, Step = {self.step_size_w:.2f} W, "
+                f"Warning = {self.warning_temp_c:.1f} C, Cutoff = {self.cutoff_temp_c:.1f} C",
+            )
             while not self._stop_event.is_set():
                 if max_steps is not None and step_num > max_steps:
                     stop_reason = f"Reached max_steps ({max_steps})"
@@ -281,7 +325,7 @@ class TestEngine:
                             record_type="CUTOFF_130C_VERIFY",
                             elapsed_s=sim_elapsed_s,
                         )
-                        return self._finalize(stop_reason, warning_triggered)
+                        return _finish_once(stop_reason)
                     if self._stop_event.is_set():
                         break
 
@@ -290,45 +334,77 @@ class TestEngine:
                     sim_elapsed_s += dt_sim
 
                     # Read power meter & adjust voltage to hold pure constant power
-                    if self.simulation_mode:
-                        pwr = self.power_meter.read_power(current_temp_c=last_lead_c)
-                    else:
-                        pwr = self.power_meter.read_power()
+                    try:
+                        if self.simulation_mode:
+                            pwr = self._call_with_retry(
+                                "Power Meter",
+                                lambda: self.power_meter.read_power(current_temp_c=last_lead_c),
+                            )
+                        else:
+                            pwr = self._call_with_retry("Power Meter", self.power_meter.read_power)
 
-                    if pwr.overload:
-                        self.psu.output_off()
-                        stop_reason = "Power Meter Overload (OL) - Safe OUTPUT OFF"
+                        if pwr.overload:
+                            self.psu.output_off()
+                            stop_reason = "Power Meter Overload (OL) - Safe OUTPUT OFF"
+                            self._log("ERROR", stop_reason)
+                            self._record_final_verification(
+                                step_num=step_num,
+                                target_power_w=target_power_w,
+                                v_val=0.0,
+                                i_val=0.0,
+                                p_val=0.0,
+                                lead_c=last_lead_c,
+                                amb_c=step_amb_c,
+                                record_type="OL_STOP_VERIFY",
+                                elapsed_s=sim_elapsed_s,
+                            )
+                            return _finish_once(stop_reason)
+
+                        ctrl = self._call_with_retry(
+                            "PSU Control",
+                            lambda: self.power_ctrl.adjust_for_target_power(
+                                target_power_w=target_power_w,
+                                measured_power_w=pwr.power_w,
+                                measured_voltage_v=pwr.voltage_v,
+                            ),
+                        )
+                        if ctrl.get("ceiling_reached") and not ceiling_logged:
+                            ceiling_logged = True
+                            self._log("WARN", f"Step {step_num}: PSU voltage ceiling reached at {self.psu.get_set_voltage():.2f} V")
+                        if self.step_settling_s > 0.0 and not self.simulation_mode:
+                            time.sleep(min(0.2, self.step_settling_s))
+
+                        if self.simulation_mode:
+                            pwr = self._call_with_retry(
+                                "Power Meter",
+                                lambda: self.power_meter.read_power(current_temp_c=last_lead_c),
+                            )
+                            last_measured_p = pwr.power_w
+                            temps = self._call_with_retry(
+                                "Data Logger GP10",
+                                lambda: self.logger.read_temperatures(power_w=last_measured_p, dt_override_s=dt_real),
+                            )
+                        else:
+                            temps = self._call_with_retry("Data Logger GP10", self.logger.read_temperatures)
+                    except InstrumentCommError as comm_exc:
+                        try:
+                            self.psu.output_off()
+                        except Exception:
+                            pass
+                        stop_reason = f"{comm_exc} (Safe OUTPUT OFF)"
                         self._log("ERROR", stop_reason)
                         self._record_final_verification(
                             step_num=step_num,
                             target_power_w=target_power_w,
-                            v_val=0.0,
-                            i_val=0.0,
-                            p_val=0.0,
+                            v_val=step_v,
+                            i_val=step_i,
+                            p_val=step_p,
                             lead_c=last_lead_c,
                             amb_c=step_amb_c,
-                            record_type="OL_STOP_VERIFY",
+                            record_type="COMM_FAULT_VERIFY",
                             elapsed_s=sim_elapsed_s,
                         )
-                        return self._finalize(stop_reason, warning_triggered)
-
-                    ctrl = self.power_ctrl.adjust_for_target_power(
-                        target_power_w=target_power_w,
-                        measured_power_w=pwr.power_w,
-                        measured_voltage_v=pwr.voltage_v,
-                    )
-                    if ctrl.get("ceiling_reached") and not ceiling_logged:
-                        ceiling_logged = True
-                        self._log("WARN", f"Step {step_num}: PSU voltage ceiling reached at {self.psu.get_set_voltage():.2f} V")
-                    if self.step_settling_s > 0.0 and not self.simulation_mode:
-                        time.sleep(min(0.2, self.step_settling_s))
-
-                    if self.simulation_mode:
-                        pwr = self.power_meter.read_power(current_temp_c=last_lead_c)
-                        last_measured_p = pwr.power_w
-                        temps = self.logger.read_temperatures(power_w=last_measured_p, dt_override_s=dt_real)
-                    else:
-                        temps = self.logger.read_temperatures()
+                        return _finish_once(stop_reason)
 
                     raw_lead_raw = temps["lead_c"]
                     raw_amb_c = float(temps["ambient_c"])
@@ -376,7 +452,7 @@ class TestEngine:
                             record_type="TC_OPEN_VERIFY",
                             elapsed_s=sim_elapsed_s,
                         )
-                        return self._finalize(stop_reason, warning_triggered)
+                        return _finish_once(stop_reason)
 
                     if verdict.tc_detached_suspected:
                         self.pause(log_message=f"TC_DETACHED_SUSPECTED: {verdict.tc_reason}")
@@ -403,7 +479,7 @@ class TestEngine:
 
                     dur_s = self.get_elapsed_duration_s()
                     sample_payload = {
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "timestamp": datetime.now().strftime(DATETIME_FMT),
                         "elapsed_s": round(sim_elapsed_s, 1),
                         "total_duration_s": round(dur_s, 1),
                         "duration_formatted": format_duration_hms(dur_s),
@@ -439,7 +515,7 @@ class TestEngine:
                             record_type="CUTOFF_130C_VERIFY",
                             elapsed_s=sim_elapsed_s,
                         )
-                        return self._finalize(stop_reason, warning_triggered)
+                        return _finish_once(stop_reason)
 
                     stab = self.stability.update(sim_elapsed_s=sim_elapsed_s, filtered_lead_c=filt_lead_c)
                     if stab.is_stable or stab.timed_out:
@@ -458,7 +534,7 @@ class TestEngine:
                             delta_t_c=dt_val,
                             rth_c_per_w=rth_val,
                             record_type=rec_type,
-                            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            timestamp=datetime.now().strftime(DATETIME_FMT),
                             elapsed_s=sim_elapsed_s,
                         )
                         self.records.append(rec)
@@ -505,13 +581,19 @@ class TestEngine:
                         record_type=rec_type,
                         elapsed_s=sim_elapsed_s,
                     )
+        except Exception as exc:
+            stop_reason = f"Unexpected Test Error: {exc} (Safe OUTPUT OFF)"
+            self._log("ERROR", stop_reason)
         finally:
+            self._unpaused_event.set()
             try:
                 self.psu.output_off()
             except Exception:
                 pass
+            if not finalized:
+                return _finish_once(stop_reason)
 
-        return self._finalize(stop_reason, warning_triggered)
+        return _finish_once(stop_reason)
 
     def _record_final_verification(
         self,
@@ -538,7 +620,7 @@ class TestEngine:
             delta_t_c=dt_val,
             rth_c_per_w=rth_val,
             record_type=record_type,
-            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            timestamp=datetime.now().strftime(DATETIME_FMT),
             elapsed_s=elapsed_s,
         )
         self.records.append(ver_rec)
@@ -549,7 +631,7 @@ class TestEngine:
         final_dur_s = self.get_elapsed_duration_s()
         with self._timer_lock:
             self._final_duration_s = final_dur_s
-            self._end_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._end_timestamp = datetime.now().strftime(DATETIME_FMT)
             start_ts = self._start_timestamp
             end_ts = self._end_timestamp
         dur_fmt = format_duration_hms(final_dur_s)

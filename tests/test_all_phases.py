@@ -54,18 +54,27 @@ def main() -> int:
     assert html_path.exists()
     assert app.exporter.raw_csv_path.exists()
     assert app.exporter.summary_csv_path.exists()
-    assert "Test Duration" in html_path.read_text(encoding="utf-8")
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "Test Duration" in html_text
+    assert "Max Rth (Stable)" in html_text
+    assert "data:image/png;base64," in html_text, "Expected embedded base64 PNG chart in HTML report"
+
+    rth_stats = ReportExporter.compute_rth_stats(app.step_records)
+    assert rth_stats["max_rth"] is not None and rth_stats["max_rth_step"] is not None
+    assert rth_stats["avg_rth"] is not None
 
     from openpyxl import load_workbook
 
     wb = load_workbook(xlsx_path)
     ws = wb["Summary"]
-    meta_keys = [ws.cell(row=r, column=1).value for r in range(1, 7)]
+    meta_keys = [ws.cell(row=r, column=1).value for r in range(1, 8)]
     assert "Test Duration" in meta_keys, "Expected Test Duration in Excel metadata header"
+    assert "Max Rth (°C/W)" in meta_keys, "Expected Max Rth (°C/W) in Excel metadata header"
 
     reloaded, meta = ReportExporter.load_summary_csv_with_metadata(app.exporter.summary_csv_path)
     assert len(reloaded) == len(app.step_records)
     assert "UUT Type" in meta and "PSU" in meta and "Stop Reason" in meta and "Test Duration" in meta
+    assert "Max Rth (C/W)" in meta, "Expected Max Rth (C/W) in Summary CSV metadata"
 
     # Verify raw 1 Hz CSV raises clear ValueError
     raw_rejected = False
@@ -113,6 +122,41 @@ def main() -> int:
     sm.acknowledge_tc_warning(current_elapsed_s=12.0)
     v_grace = sm.evaluate(raw_lead_c=42.0, filtered_lead_c=42.0, ambient_c=24.5, power_w=1.0, output_on=True, elapsed_s=15.0, step_elapsed_s=15.0)
     assert v_grace.tc_detached_suspected is False, "Grace period must suppress TC warning immediately after Proceed"
+
+    # Verify mid-test communication failure triggers COMM_FAULT_VERIFY and PSU OUTPUT OFF
+    from core.test_engine import TestEngine
+    from drivers import MockGP10LoggerDriver, MockPowerMeterDriver, MockPSUDriver
+
+    class _FailingLogger(MockGP10LoggerDriver):
+        def read_temperatures(self, power_w: float = 0.0, dt_override_s=None):
+            raise ConnectionError("Simulated GP10 LAN disconnect")
+
+    psu_comm = MockPSUDriver()
+    psu_comm.connect()
+    wt_comm = MockPowerMeterDriver(psu=psu_comm)
+    wt_comm.connect()
+    log_comm = _FailingLogger()
+    log_comm.connect()
+    eng_comm = TestEngine(psu=psu_comm, power_meter=wt_comm, logger=log_comm, settings=settings)
+    comm_res = eng_comm.run(max_steps=2, sim_sleep_s=0.0)
+    assert comm_res["output_on"] is False, "PSU output must be OFF after COMM_FAULT"
+    assert "COMM_FAULT" in comm_res["stop_reason"], f"Expected COMM_FAULT in stop_reason, got {comm_res['stop_reason']}"
+    assert any(r.record_type == "COMM_FAULT_VERIFY" for r in comm_res["records"]), "Expected COMM_FAULT_VERIFY row"
+
+    # Verify failed connection on start does NOT leave _test_running=True or create orphan CSV files
+    app_fail = build_app(settings=settings)
+    raw_before = set(app_fail.raw_dir.glob("*.csv"))
+    def _fail_connect():
+        raise ConnectionError("Simulated VI_ERROR_INTF_NUM_NCONFIG")
+    app_fail.connect_equipment = _fail_connect  # type: ignore[method-assign]
+    conn_failed = False
+    try:
+        app_fail.start_test(run_in_background=False, max_steps=1)
+    except ConnectionError:
+        conn_failed = True
+    assert conn_failed, "Expected ConnectionError when hardware connection fails on start"
+    assert app_fail._test_running is False, "_test_running must remain False after failed start connection"
+    assert set(app_fail.raw_dir.glob("*.csv")) == raw_before, "No orphan Raw CSV should be created on failed connection"
 
     print("ALL PHASE TESTS PASSED")
     print("Stop Reason :", result["stop_reason"])

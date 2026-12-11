@@ -1,7 +1,7 @@
 {
   "app_name": "IECEx Thermal Derating",
-  "simulation_mode": true,
-  "sim_time_scale": 5.0,
+  "simulation_mode": false,
+  "sim_time_scale": 1.0,
   "uut": {
     "uut_type": "Zener Diode",
     "part_model": "1N5349B",

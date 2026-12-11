@@ -143,6 +143,8 @@ class MockGP10LoggerDriver:
         self._time_scale = max(0.1, float(time_scale))
         self._lead_temp = float(ambient_c)
         self._last_wall = time.monotonic()
+        self._inject_open_flag: bool = False
+        self._drop_hold_samples: int = 0
 
     def set_time_scale(self, scale: float) -> None:
         self._time_scale = max(0.1, float(scale))
@@ -150,6 +152,17 @@ class MockGP10LoggerDriver:
     def reset_thermal_state(self) -> None:
         self._lead_temp = self._ambient_base
         self._last_wall = time.monotonic()
+        self._inject_open_flag = False
+        self._drop_hold_samples = 0
+
+    def inject_sudden_drop(self, drop_c: float = 12.0) -> None:
+        """Immediately drop simulated lead temperature and hold for 5 samples to trigger TC_DETACHED_SUSPECTED."""
+        self._lead_temp = max(self._ambient_base, self._lead_temp - abs(float(drop_c)))
+        self._drop_hold_samples = 5
+
+    def inject_open_tc(self) -> None:
+        """Force the next temperature read to return an open-circuit fault ('OPEN') to trigger TC_OPEN_FAULT."""
+        self._inject_open_flag = True
 
     def connect(self) -> Dict[str, object]:
         self.connected = True
@@ -159,16 +172,27 @@ class MockGP10LoggerDriver:
     def disconnect(self) -> None:
         self.connected = False
 
-    def step_thermal_model(self, power_w: float, dt_override_s: Optional[float] = None) -> Dict[str, float]:
+    def step_thermal_model(self, power_w: float, dt_override_s: Optional[float] = None) -> Dict[str, object]:
         now = time.monotonic()
         dt_real = dt_override_s if dt_override_s is not None else max(0.05, now - self._last_wall)
         self._last_wall = now
         dt_sim = dt_real * self._time_scale
 
         amb_c = self._ambient_base + 0.10 * math.sin(now * 0.05)
-        steady_lead = amb_c + self._rth * max(0.0, float(power_w))
-        alpha = 1.0 - math.exp(-dt_sim / self._tau_s)
-        self._lead_temp += (steady_lead - self._lead_temp) * alpha
+
+        if self._inject_open_flag:
+            self._inject_open_flag = False
+            return {
+                "lead_c": "OPEN",
+                "ambient_c": round(amb_c + random.gauss(0.0, 0.02), 2),
+            }
+
+        if self._drop_hold_samples > 0:
+            self._drop_hold_samples -= 1
+        else:
+            steady_lead = amb_c + self._rth * max(0.0, float(power_w))
+            alpha = 1.0 - math.exp(-dt_sim / self._tau_s)
+            self._lead_temp += (steady_lead - self._lead_temp) * alpha
 
         noise = random.gauss(0.0, 0.05)
         if random.random() < 0.02:
@@ -179,7 +203,7 @@ class MockGP10LoggerDriver:
             "ambient_c": round(amb_c + random.gauss(0.0, 0.02), 2),
         }
 
-    def read_temperatures(self, power_w: float = 0.0, dt_override_s: Optional[float] = None) -> Dict[str, float]:
+    def read_temperatures(self, power_w: float = 0.0, dt_override_s: Optional[float] = None) -> Dict[str, object]:
         if not self.connected:
             raise ConnectionError("MockGP10LoggerDriver is not connected.")
         return self.step_thermal_model(power_w=power_w, dt_override_s=dt_override_s)
