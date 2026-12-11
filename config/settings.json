@@ -1,6 +1,6 @@
 {
   "app_name": "IECEx Thermal Derating",
-  "simulation_mode": false,
+  "simulation_mode": true,
   "sim_time_scale": 1.0,
   "uut": {
     "uut_type": "Zener Diode",

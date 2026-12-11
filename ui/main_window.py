@@ -836,21 +836,33 @@ class ThermalDeratingApp:
 
         cards = ctk.CTkFrame(right, fg_color="transparent")
         cards.pack(fill="x", pady=4)
+        for col_i in range(4):
+            cards.grid_columnconfigure(col_i, weight=1, uniform="kpi_cards")
 
-        def _make_card(title: str, init_val: str, sub: str = "") -> tuple[ctk.CTkFrame, ctk.CTkLabel, ctk.CTkLabel]:
-            f = ctk.CTkFrame(cards, fg_color="#FFFFFF", corner_radius=10, border_width=1, border_color="#E2E8F0")
-            f.pack(side="left", fill="both", expand=True, padx=5, pady=2)
-            ctk.CTkLabel(f, text=title, text_color="#64748B", font=("Segoe UI", 12)).pack(anchor="w", padx=14, pady=(10, 2))
-            v_lbl = ctk.CTkLabel(f, text=init_val, font=("Segoe UI", 24, "bold"), text_color="#0F172A")
-            v_lbl.pack(anchor="w", padx=14)
-            s_lbl = ctk.CTkLabel(f, text=sub, text_color="#16A34A", font=("Segoe UI", 11))
-            s_lbl.pack(anchor="w", padx=14, pady=(2, 10))
+        kpi_title_font = ctk.CTkFont(family="Segoe UI", size=12, weight="normal")
+        kpi_value_font = ctk.CTkFont(family="Consolas", size=18, weight="bold")
+        kpi_sub_font = ctk.CTkFont(family="Segoe UI", size=11, weight="normal")
+
+        def _make_card(
+            col_idx: int,
+            title: str,
+            init_val: str,
+            sub: str = "",
+        ) -> tuple[ctk.CTkFrame, ctk.CTkLabel, ctk.CTkLabel]:
+            f = ctk.CTkFrame(cards, fg_color="#FFFFFF", corner_radius=10, border_width=1, border_color="#E2E8F0", height=96)
+            f.grid(row=0, column=col_idx, sticky="nsew", padx=5, pady=2)
+            f.pack_propagate(False)
+            ctk.CTkLabel(f, text=title, text_color="#64748B", font=kpi_title_font, anchor="w").pack(fill="x", padx=14, pady=(10, 2))
+            v_lbl = ctk.CTkLabel(f, text=init_val, font=kpi_value_font, text_color="#0F172A", anchor="w")
+            v_lbl.pack(fill="x", padx=14)
+            s_lbl = ctk.CTkLabel(f, text=sub, text_color="#16A34A", font=kpi_sub_font, anchor="w")
+            s_lbl.pack(fill="x", padx=14, pady=(2, 8))
             return f, v_lbl, s_lbl
 
-        lead_box, lead_val, lead_sub = _make_card("Lead Temp", "-- °C", "Normal")
-        _, amb_val, _ = _make_card("Ambient", "-- °C", "Target 24 ± 5 °C")
-        _, pwr_val, pwr_sub = _make_card("Power", "-- W", "Pure Constant Power")
-        _, vi_val, vi_sub = _make_card("Voltage & Current", "-- V | -- A", "Waiting")
+        lead_box, lead_val, lead_sub = _make_card(0, "Lead Temp", "-- °C", "Normal")
+        _, amb_val, _ = _make_card(1, "Ambient", "-- °C", "Target 24 ± 5 °C")
+        _, pwr_val, pwr_sub = _make_card(2, "Power", "-- W", "Pure Constant Power")
+        _, vi_val, vi_sub = _make_card(3, "Voltage & Current", "-- V | -- A", "Waiting")
 
         tabs = ctk.CTkTabview(right, fg_color="#FFFFFF")
         tabs.pack(fill="both", expand=True, pady=(6, 4))
@@ -1296,7 +1308,14 @@ class ThermalDeratingApp:
                     btn_start.configure(state="normal")
 
             if s:
-                lead_val.configure(text=f"{s.get('lead_filtered_c', '--')} °C")
+                lead_num = s.get("lead_filtered_c")
+                amb_num = s.get("ambient_c")
+                pwr_num = s.get("power_w")
+                tgt_num = s.get("target_power_w")
+                v_num = s.get("voltage_v")
+                i_num = s.get("current_a")
+
+                lead_val.configure(text=f"{float(lead_num):.2f} °C" if isinstance(lead_num, (int, float)) else "-- °C")
                 if tc_warning_active:
                     lead_box.configure(border_color="#DC2626", fg_color="#FEF2F2")
                     lead_sub.configure(text="TC DETACHED? (Paused)", text_color="#DC2626")
@@ -1306,10 +1325,14 @@ class ThermalDeratingApp:
                 else:
                     lead_box.configure(border_color="#E2E8F0", fg_color="#FFFFFF")
                     lead_sub.configure(text="Normal", text_color="#16A34A")
-                amb_val.configure(text=f"{s.get('ambient_c', '--')} °C")
-                pwr_val.configure(text=f"{s.get('power_w', '--')} W")
-                pwr_sub.configure(text=f"Pure Constant Power • Target {s.get('target_power_w', '--')} W")
-                vi_val.configure(text=f"{s.get('voltage_v', '--')} V | {s.get('current_a', '--')} A")
+                amb_val.configure(text=f"{float(amb_num):.2f} °C" if isinstance(amb_num, (int, float)) else "-- °C")
+                pwr_val.configure(text=f"{float(pwr_num):.4f} W" if isinstance(pwr_num, (int, float)) else "-- W")
+                tgt_txt = f"{float(tgt_num):.2f}" if isinstance(tgt_num, (int, float)) else "--"
+                pwr_sub.configure(text=f"Pure Constant Power • Target {tgt_txt} W")
+                if isinstance(v_num, (int, float)) and isinstance(i_num, (int, float)):
+                    vi_val.configure(text=f"{float(v_num):.4f} V | {float(i_num):.4f} A")
+                else:
+                    vi_val.configure(text="-- V | -- A")
                 if self.engine is not None and self.engine.is_paused():
                     vi_sub.configure(text="PAUSED (Awaiting Stop Confirmation)")
                 else:
