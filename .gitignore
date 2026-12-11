@@ -15,9 +15,6 @@ logs/
 tests/smoke_test.py
 run_prebuild_check.bat
 
-# Excluded project files
-/requirements.txt
-
 # Excluded Agent files
 AGENTS.md
 agent.md
