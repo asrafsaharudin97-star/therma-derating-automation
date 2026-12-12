@@ -1,0 +1,11 @@
+
+.venv/
+__pycache__/
+logs/
+build/
+dist/
+
+reports/
+*.xlsx
+*.csv
+*.html

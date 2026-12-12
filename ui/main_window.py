@@ -861,6 +861,18 @@ class ThermalDeratingApp:
 
         controls_locked = {"locked": False}
 
+        def _on_stop_temp_change(*_args: Any) -> None:
+            if controls_locked["locked"]:
+                return
+            try:
+                val = float(stop_temp_var.get().strip())
+                if val > 0:
+                    self.settings["uut"]["cutoff_temp_c"] = val
+            except (TypeError, ValueError):
+                pass
+
+        stop_temp_var.trace_add("write", _on_stop_temp_change)
+
         def _set_controls_locked(locked: bool) -> None:
             state = "disabled" if locked else "normal"
             controls_locked["locked"] = locked
@@ -1696,8 +1708,10 @@ class ThermalDeratingApp:
             if times_snap:
                 ax.clear()
                 ax.plot(times_snap, temps_snap, color="#2563EB", linewidth=2)
-                ax.axhline(self.settings["uut"].get("warning_temp_c", 100.0), color="#F59E0B", linestyle="--", label="100 °C Warning")
-                ax.axhline(self.settings["uut"].get("cutoff_temp_c", 130.0), color="#EF4444", linestyle="--", label="130 °C Cutoff")
+                warning_c = float(self.settings["uut"].get("warning_temp_c", 100.0))
+                cutoff_c = float(self.settings["uut"].get("cutoff_temp_c", 130.0))
+                ax.axhline(warning_c, color="#F59E0B", linestyle="--", label=f"{warning_c:g} °C Warning")
+                ax.axhline(cutoff_c, color="#EF4444", linestyle="--", label=f"{cutoff_c:g} °C Cutoff")
 
                 x_span = max(times_snap[-1] - times_snap[0], 1e-3)
                 placed_pts: List[tuple[float, float]] = []
