@@ -9,3 +9,4 @@ reports/
 *.xlsx
 *.csv
 *.html
+.vscode/settings.json
