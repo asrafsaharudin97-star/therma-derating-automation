@@ -1,9 +1,9 @@
 {
   "app_name": "IECEx Thermal Derating",
   "simulation_mode": true,
-  "sim_time_scale": 1.0,
+  "sim_time_scale": 5.0,
   "uut": {
-    "uut_type": "Zener Diode",
+    "uut_type": "Resistor",
     "part_model": "1N5349B",
     "sample_id": "S-001",
     "operator": "M. Asraf",
@@ -29,7 +29,7 @@
     "timeout_ms": 3000
   },
   "logger_gp10": {
-    "ip_address": "192.168.1.50",
+    "ip_address": "192.168.0.10",
     "protocol": "ASCII",
     "port": 34434,
     "lead_channel": "0002",

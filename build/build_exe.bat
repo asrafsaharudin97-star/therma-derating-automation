@@ -2,20 +2,32 @@
 setlocal
 
 REM Configurable external release folder (sibling to project root, keeping source tree clean)
+set "PROJECT_ROOT=%~dp0.."
+for %%I in ("%PROJECT_ROOT%") do set "PROJECT_ROOT=%%~fI"
 set "RELEASE_DIR=%~dp0..\..\IECEx_Thermal_Derating_Release"
 for %%I in ("%RELEASE_DIR%") do set "RELEASE_DIR=%%~fI"
 
-cd /d "%~dp0.."
+cd /d "%PROJECT_ROOT%"
 
 echo Checking PyVISA / VISA runtime availability...
 python -c "import pyvisa; rm = pyvisa.ResourceManager(); print('VISA OK:', rm.list_resources()); rm.close()"
+
+echo Checking PyInstaller availability...
+python -m PyInstaller --version >nul 2>&1
+if errorlevel 1 (
+  echo.
+  echo [ERROR] PyInstaller is not installed for this Python environment.
+  echo Run: python -m pip install pyinstaller
+  pause
+  exit /b 1
+)
 
 echo.
 echo Building standalone executable into:
 echo   %RELEASE_DIR%
 echo.
 
-pyinstaller --noconfirm --onefile --windowed ^
+python -m PyInstaller --noconfirm --onefile --windowed ^
   --name "IECEx_Thermal_Derating" ^
   --distpath "%RELEASE_DIR%" ^
   --workpath "%RELEASE_DIR%\_build_temp\work" ^
@@ -25,8 +37,8 @@ pyinstaller --noconfirm --onefile --windowed ^
   --hidden-import openpyxl ^
   --hidden-import matplotlib.backends.backend_tkagg ^
   --hidden-import matplotlib.backends.backend_agg ^
-  --add-data "config/settings.json;config" ^
-  main.py
+  --add-data "%PROJECT_ROOT%\config\settings.json;config" ^
+  "%PROJECT_ROOT%\main.py"
 
 if errorlevel 1 (
   echo.
