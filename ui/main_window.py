@@ -1671,7 +1671,7 @@ class ThermalDeratingApp:
                     elif "OVERLOAD" in ru or "(OL)" in ru or "OL_STOP" in ru:
                         short_lbl, st_col = "UUT SHORT", "#DC2626"
                     elif "CUTOFF" in ru:
-                        short_lbl, st_col = "CUTOFF 130°C", "#EA580C"
+                        short_lbl, st_col = f"CUTOFF {float(self.settings['uut'].get('cutoff_temp_c', 130.0)):g}°C", "#EA580C"
                     elif "COMM_FAULT" in ru:
                         short_lbl, st_col = "COMM FAULT", "#DC2626"
                     elif "STOPPED" in ru:
