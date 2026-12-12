@@ -22,6 +22,15 @@ if errorlevel 1 (
   exit /b 1
 )
 
+echo Checking application icon...
+if not exist "%PROJECT_ROOT%\assets\thermal.ico" (
+  echo.
+  echo [ERROR] Application icon not found: %PROJECT_ROOT%\assets\thermal.ico
+  echo Please place thermal.ico in the assets\ folder before building.
+  pause
+  exit /b 1
+)
+
 echo.
 echo Building standalone executable into:
 echo   %RELEASE_DIR%
@@ -29,6 +38,7 @@ echo.
 
 python -m PyInstaller --noconfirm --onefile --windowed ^
   --name "IECEx_Thermal_Derating" ^
+  --icon "%PROJECT_ROOT%\assets\thermal.ico" ^
   --distpath "%RELEASE_DIR%" ^
   --workpath "%RELEASE_DIR%\_build_temp\work" ^
   --specpath "%RELEASE_DIR%\_build_temp\spec" ^
@@ -38,6 +48,7 @@ python -m PyInstaller --noconfirm --onefile --windowed ^
   --hidden-import matplotlib.backends.backend_tkagg ^
   --hidden-import matplotlib.backends.backend_agg ^
   --add-data "%PROJECT_ROOT%\config\settings.json;config" ^
+  --add-data "%PROJECT_ROOT%\assets\thermal.ico;assets" ^
   "%PROJECT_ROOT%\main.py"
 
 if errorlevel 1 (

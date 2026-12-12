@@ -4,6 +4,13 @@ import argparse
 import sys
 from pathlib import Path
 
+if sys.platform == "win32":
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("IECEx.ThermalDerating.v1")
+    except Exception:
+        pass
+
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

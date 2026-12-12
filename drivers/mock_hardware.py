@@ -88,10 +88,22 @@ class MockPowerMeterDriver:
         self.load_resistance_ohm = float(load_resistance_ohm)
         self.auto_range = auto_range
         self.connected = False
+        self._uut_open_burn: bool = False
+        self._uut_short_overload: bool = False
 
     def connect(self) -> Dict[str, object]:
         self.connected = True
+        self._uut_open_burn = False
+        self._uut_short_overload = False
         return {"connected": True, "model": self.model, "identity": self.identity, "address": self.visa_address, "simulated": True}
+
+    def inject_uut_open_burn(self) -> None:
+        """Simulate a blown/open-circuit UUT (I ~ 0 A, P ~ 0 W regardless of PSU voltage)."""
+        self._uut_open_burn = True
+
+    def inject_uut_short_overload(self) -> None:
+        """Simulate a shorted UUT triggering Power Meter Overload (OL)."""
+        self._uut_short_overload = True
 
     def disconnect(self) -> None:
         self.connected = False
@@ -100,7 +112,13 @@ class MockPowerMeterDriver:
         if not self._psu.is_output_on() or self._psu.get_set_voltage() <= 0.0:
             return PowerReading(voltage_v=0.0, current_a=0.0, power_w=0.0, overload=False, raw="0.0,0.0,0.0")
 
+        if self._uut_short_overload:
+            return PowerReading(voltage_v=0.0, current_a=0.0, power_w=0.0, overload=True, raw="OL")
+
         v_psu = self._psu.get_set_voltage()
+        if self._uut_open_burn:
+            v_open = round(v_psu, 4)
+            return PowerReading(voltage_v=v_open, current_a=0.0, power_w=0.0, overload=False, raw=f"{v_open},0.0,0.0")
         r_series = self.series_resistor_ohm if self.series_resistor_ohm is not None else 0.0
         r_eff = self.load_resistance_ohm * (1.0 + 0.0012 * max(0.0, current_temp_c - 25.0))
         r_total = max(0.1, r_series + r_eff)

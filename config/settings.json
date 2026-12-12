@@ -1,7 +1,7 @@
 {
   "app_name": "IECEx Thermal Derating",
   "simulation_mode": true,
-  "sim_time_scale": 5.0,
+  "sim_time_scale": 1.0,
   "uut": {
     "uut_type": "Resistor",
     "part_model": "1N5349B",
@@ -10,15 +10,15 @@
     "series_resistor": "None (Direct)",
     "rated_power_w": 2.0,
     "start_multiplier": 0.5,
-    "step_size_w": 0.25,
+    "step_size_w": 0.5,
     "warning_temp_c": 100.0,
     "cutoff_temp_c": 130.0
   },
   "psu": {
-    "model_preference": "AUTO",
+    "model_preference": "E3648A",
     "visa_address": "GPIB0::5",
     "e3648a_channel": 1,
-    "voltage_range": "HIGH_20V",
+    "voltage_range": "LOW_8V",
     "power_tolerance_pct": 1.0,
     "step_settling_s": 0.8,
     "poll_interval_s": 1.0

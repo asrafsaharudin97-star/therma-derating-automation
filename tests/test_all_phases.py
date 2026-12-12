@@ -158,6 +158,46 @@ def main() -> int:
     assert app_fail._test_running is False, "_test_running must remain False after failed start connection"
     assert set(app_fail.raw_dir.glob("*.csv")) == raw_before, "No orphan Raw CSV should be created on failed connection"
 
+    # Verify UUT Open-Circuit Burn detection triggers UUT_OPEN_BURN_VERIFY, PSU OUTPUT OFF, and captures pre_fault readings
+    app_burn = build_app(settings=settings)
+    app_burn.connect_equipment()
+    orig_read_burn = app_burn.power_meter.read_power
+    burn_ticks = {"n": 0}
+    def _read_then_burn(current_temp_c: float = 25.0):
+        burn_ticks["n"] += 1
+        if burn_ticks["n"] == 3:
+            app_burn.power_meter.inject_uut_open_burn()
+        return orig_read_burn(current_temp_c=current_temp_c)
+    app_burn.power_meter.read_power = _read_then_burn  # type: ignore[method-assign]
+    burn_res = app_burn.start_test(run_in_background=False, max_steps=2, sim_sleep_s=0.0)
+    assert burn_res is not None
+    assert burn_res["output_on"] is False, "PSU output must be OFF after UUT_OPEN_BURN"
+    assert "UUT_OPEN_BURN" in burn_res["stop_reason"], f"Expected UUT_OPEN_BURN, got {burn_res['stop_reason']}"
+    assert any(r.record_type == "UUT_OPEN_BURN_VERIFY" for r in burn_res["records"]), "Expected UUT_OPEN_BURN_VERIFY row"
+    assert burn_res.get("pre_fault_voltage_v", 0.0) > 0.0, "Expected pre_fault_voltage_v > 0 on open-burn"
+    assert burn_res.get("pre_fault_current_a", 0.0) > 0.0, "Expected pre_fault_current_a > 0 on open-burn"
+    assert app_burn._test_running is False, "_test_running must be False after UUT_OPEN_BURN"
+
+    # Verify UUT Short-Circuit / Overload triggers OL_STOP_VERIFY, PSU OUTPUT OFF, and captures pre_fault readings
+    app_short = build_app(settings=settings)
+    app_short.connect_equipment()
+    orig_read_short = app_short.power_meter.read_power
+    short_ticks = {"n": 0}
+    def _read_then_short(current_temp_c: float = 25.0):
+        short_ticks["n"] += 1
+        if short_ticks["n"] == 3:
+            app_short.power_meter.inject_uut_short_overload()
+        return orig_read_short(current_temp_c=current_temp_c)
+    app_short.power_meter.read_power = _read_then_short  # type: ignore[method-assign]
+    short_res = app_short.start_test(run_in_background=False, max_steps=2, sim_sleep_s=0.0)
+    assert short_res is not None
+    assert short_res["output_on"] is False, "PSU output must be OFF after OL_STOP"
+    assert "Overload" in short_res["stop_reason"], f"Expected Overload, got {short_res['stop_reason']}"
+    assert any(r.record_type == "OL_STOP_VERIFY" for r in short_res["records"]), "Expected OL_STOP_VERIFY row"
+    assert short_res.get("pre_fault_voltage_v", 0.0) > 0.0, "Expected pre_fault_voltage_v > 0 on overload"
+    assert short_res.get("pre_fault_current_a", 0.0) > 0.0, "Expected pre_fault_current_a > 0 on overload"
+    assert app_short._test_running is False, "_test_running must be False after OL_STOP"
+
     print("ALL PHASE TESTS PASSED")
     print("Stop Reason :", result["stop_reason"])
     for r in app.step_records:

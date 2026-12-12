@@ -278,20 +278,56 @@ class TestEngine:
         warning_logged = False
         last_measured_p = 0.0
         last_lead_c = 25.0
+        last_valid_reading: Optional[Dict[str, Any]] = None
+        pre_fault_info: Optional[Dict[str, Any]] = None
         finalized = False
 
         def _finish_once(reason: str) -> Dict[str, Any]:
             nonlocal finalized
             finalized = True
-            return self._finalize(reason, warning_triggered)
+            return self._finalize(reason, warning_triggered, pre_fault_info=pre_fault_info)
+
+        def _capture_pre_fault(fault_type: str, amb_c: float, lead_c: float) -> Dict[str, Any]:
+            if last_valid_reading is not None:
+                info = {
+                    "fault_type": fault_type,
+                    "pre_fault_voltage_v": last_valid_reading["voltage_v"],
+                    "pre_fault_current_a": last_valid_reading["current_a"],
+                    "pre_fault_power_w": last_valid_reading["power_w"],
+                    "pre_fault_lead_temp_c": last_valid_reading["lead_temp_c"],
+                    "pre_fault_ambient_c": last_valid_reading["ambient_c"],
+                    "pre_fault_timestamp": last_valid_reading["timestamp"],
+                }
+            else:
+                info = {
+                    "fault_type": fault_type,
+                    "pre_fault_voltage_v": 0.0,
+                    "pre_fault_current_a": 0.0,
+                    "pre_fault_power_w": 0.0,
+                    "pre_fault_lead_temp_c": round(lead_c, 2),
+                    "pre_fault_ambient_c": round(amb_c, 2),
+                    "pre_fault_timestamp": datetime.now().strftime(DATETIME_FMT),
+                }
+            self._log(
+                "INFO",
+                f"Pre-Fault Last Valid: V={info['pre_fault_voltage_v']:.4f} V, "
+                f"I={info['pre_fault_current_a']:.4f} A, P={info['pre_fault_power_w']:.4f} W, "
+                f"Lead={info['pre_fault_lead_temp_c']:.2f} C (before {fault_type})",
+            )
+            return info
 
         try:
             self.psu.safe_reset()
             self.psu.output_on()
+            mode_info = (
+                f"FIXED_TIME ({self.stability.fixed_step_duration_s:.0f} s)"
+                if self.stability.mode == "FIXED_TIME"
+                else "AUTO_STABILIZE"
+            )
             self._log(
                 "INFO",
                 f"Test started: Start P = {start_power_w:.2f} W, Step = {self.step_size_w:.2f} W, "
-                f"Warning = {self.warning_temp_c:.1f} C, Cutoff = {self.cutoff_temp_c:.1f} C",
+                f"Warning = {self.warning_temp_c:.1f} C, Cutoff = {self.cutoff_temp_c:.1f} C, Mode = {mode_info}",
             )
             while not self._stop_event.is_set():
                 if max_steps is not None and step_num > max_steps:
@@ -308,6 +344,7 @@ class TestEngine:
                 step_i = 0.0
                 step_p = 0.0
                 ceiling_logged = False
+                uut_open_streak = 0
 
                 while not self._stop_event.is_set():
                     if self._wait_if_paused():
@@ -345,6 +382,7 @@ class TestEngine:
 
                         if pwr.overload:
                             self.psu.output_off()
+                            pre_fault_info = _capture_pre_fault("OL_STOP_VERIFY", step_amb_c, last_lead_c)
                             stop_reason = "Power Meter Overload (OL) - Safe OUTPUT OFF"
                             self._log("ERROR", stop_reason)
                             self._record_final_verification(
@@ -427,6 +465,46 @@ class TestEngine:
                     step_v = pwr.voltage_v
                     step_i = pwr.current_a
                     step_p = pwr.power_w
+
+                    # Detect UUT Open-Circuit Burn (commanded V > 1.0 V or PSU ceiling, yet I ~ 0 A or P < 5% target for 3 consecutive samples)
+                    cmd_v = self.psu.get_set_voltage()
+                    if (ctrl.get("ceiling_reached") or cmd_v > 1.0) and (
+                        step_i < 0.005 or step_p < 0.05 * target_power_w
+                    ):
+                        uut_open_streak += 1
+                    else:
+                        uut_open_streak = 0
+
+                    if uut_open_streak >= 3:
+                        self.psu.output_off()
+                        pre_fault_info = _capture_pre_fault("UUT_OPEN_BURN_VERIFY", step_amb_c, last_lead_c)
+                        stop_reason = (
+                            f"UUT_OPEN_BURN: Open-circuit / component burn detected "
+                            f"(PSU={cmd_v:.2f} V, I={step_i:.4f} A, P={step_p:.4f} W) - Safe OUTPUT OFF"
+                        )
+                        self._log("ERROR", stop_reason)
+                        self._record_final_verification(
+                            step_num=step_num,
+                            target_power_w=target_power_w,
+                            v_val=step_v,
+                            i_val=step_i,
+                            p_val=step_p,
+                            lead_c=last_lead_c,
+                            amb_c=step_amb_c,
+                            record_type="UUT_OPEN_BURN_VERIFY",
+                            elapsed_s=sim_elapsed_s,
+                        )
+                        return _finish_once(stop_reason)
+
+                    if not pwr.overload and step_i >= 0.005 and uut_open_streak == 0 and not math.isnan(last_lead_c):
+                        last_valid_reading = {
+                            "voltage_v": round(step_v, 4),
+                            "current_a": round(step_i, 5),
+                            "power_w": round(step_p, 4),
+                            "lead_temp_c": round(last_lead_c, 2),
+                            "ambient_c": round(step_amb_c, 2),
+                            "timestamp": datetime.now().strftime(DATETIME_FMT),
+                        }
 
                     verdict = self.safety.evaluate(
                         raw_lead_c=raw_lead_raw,
@@ -627,7 +705,12 @@ class TestEngine:
         if self.on_step_recorded:
             self.on_step_recorded(ver_rec)
 
-    def _finalize(self, stop_reason: str, warning_triggered: bool) -> Dict[str, Any]:
+    def _finalize(
+        self,
+        stop_reason: str,
+        warning_triggered: bool,
+        pre_fault_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         final_dur_s = self.get_elapsed_duration_s()
         with self._timer_lock:
             self._final_duration_s = final_dur_s
@@ -635,7 +718,7 @@ class TestEngine:
             start_ts = self._start_timestamp
             end_ts = self._end_timestamp
         dur_fmt = format_duration_hms(final_dur_s)
-        result = {
+        result: Dict[str, Any] = {
             "stop_reason": stop_reason,
             "warning_100c_triggered": warning_triggered,
             "records": list(self.records),
@@ -644,7 +727,17 @@ class TestEngine:
             "duration_formatted": dur_fmt,
             "start_timestamp": start_ts,
             "end_timestamp": end_ts,
+            "pre_fault_info": pre_fault_info,
         }
+        if pre_fault_info:
+            result.update({
+                "fault_type": pre_fault_info["fault_type"],
+                "pre_fault_voltage_v": pre_fault_info["pre_fault_voltage_v"],
+                "pre_fault_current_a": pre_fault_info["pre_fault_current_a"],
+                "pre_fault_power_w": pre_fault_info["pre_fault_power_w"],
+                "pre_fault_lead_temp_c": pre_fault_info["pre_fault_lead_temp_c"],
+                "pre_fault_ambient_c": pre_fault_info["pre_fault_ambient_c"],
+            })
         if self.on_finished:
             self.on_finished(result)
         return result

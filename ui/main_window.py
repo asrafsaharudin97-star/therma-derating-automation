@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import sys
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -29,6 +30,38 @@ from reporting import ReportExporter
 from reporting.exporter import get_app_base_dir, get_local_appdata_dir, resolve_writable_dir
 from .settings_dialog import SettingsDialogController
 from .tooltip import ToolTip
+
+
+def get_resource_path(rel_path: str) -> Path:
+    """Resolve bundled read-only assets via sys._MEIPASS when frozen, else project root."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS")) / rel_path
+    return Path(__file__).resolve().parents[1] / rel_path
+
+
+def _apply_window_icon(win: Any, icon_path: Path, is_root: bool = False, delayed: bool = True) -> None:
+    """Safely apply .ico icon to a Tk/CTk window or CTkToplevel dialog (defeating CTk's 200ms reset)."""
+    if not icon_path.exists():
+        return
+    icon_str = str(icon_path.resolve())
+
+    def _set() -> None:
+        try:
+            if is_root:
+                win.wm_iconbitmap(default=icon_str)
+            win.wm_iconbitmap(icon_str)
+        except Exception:
+            try:
+                win.iconbitmap(icon_str)
+            except Exception:
+                pass
+
+    _set()
+    if delayed:
+        try:
+            win.after(250, _set)
+        except Exception:
+            pass
 
 
 def _default_config_path() -> Path:
@@ -86,7 +119,11 @@ class ThermalDeratingApp:
         self._pending_tc_warning: Optional[str] = None
         self._tc_warning_active: bool = False
         self._tc_modal_open: bool = False
+        self._alert_stop_event: threading.Event = threading.Event()
+        self._alert_thread: Optional[threading.Thread] = None
+        self._last_chime_step: Optional[int] = None
         self._force_table_refresh: bool = False
+        self.last_pre_fault_info: Optional[Dict[str, Any]] = None
         self.loaded_past_csv_name: Optional[str] = None
         self.loaded_past_metadata: Dict[str, str] = {}
 
@@ -232,12 +269,14 @@ class ThermalDeratingApp:
             self.latest_sample = {}
             self.last_stop_reason = ""
             self.last_duration_formatted = "00:00:00"
+            self.last_pre_fault_info = None
             self.loaded_past_csv_name = None
             self.loaded_past_metadata = {}
             self._test_running = True
             self._pending_completion_notice = None
             self._pending_tc_warning = None
             self._tc_warning_active = False
+            self._last_chime_step = None
             self._force_table_refresh = True
 
         self.exporter = ReportExporter(settings=self.settings, equipment_info=self.equipment_labels)
@@ -271,9 +310,11 @@ class ThermalDeratingApp:
         def _on_finished(res: Dict[str, Any]) -> None:
             stop_reason = res.get("stop_reason", "") or "Completed"
             dur_fmt = str(res.get("duration_formatted", "00:00:00"))
+            pre_fault = res.get("pre_fault_info")
             with self._state_lock:
                 self.last_stop_reason = stop_reason
                 self.last_duration_formatted = dur_fmt
+                self.last_pre_fault_info = pre_fault
                 self._test_running = False
                 self._tc_warning_active = False
                 records_snapshot = list(self.step_records)
@@ -285,6 +326,7 @@ class ThermalDeratingApp:
                     records_snapshot,
                     stop_reason=stop_reason,
                     duration_formatted=dur_fmt,
+                    pre_fault_info=pre_fault,
                 )
                 saved_name = saved.name
                 self.log_event("INFO", f"Final Summary CSV saved (Duration {dur_fmt}): {saved}")
@@ -298,6 +340,9 @@ class ThermalDeratingApp:
             if "TC_OPEN_FAULT" in reason_upper:
                 kind = "error"
                 title = "Thermocouple Open / Burnout Fault"
+            elif "UUT_OPEN_BURN" in reason_upper:
+                kind = "error"
+                title = "UUT Open-Circuit / Component Burn"
             elif "COMM_FAULT" in reason_upper:
                 kind = "error"
                 title = "Instrument Communication Fault"
@@ -317,7 +362,12 @@ class ThermalDeratingApp:
                 f"Test Duration: {dur_fmt}\n"
                 f"Stable Steps Recorded: {stable_count} (Peak Lead: {peak_lead_txt})\n"
                 f"Max Rth: {rth_stats['max_rth_text']}\n"
-                f"Saved Summary File: {saved_name}"
+                + (
+                    f"Pre-Fault (Last Valid): {ReportExporter.format_pre_fault_text(pre_fault)}\n"
+                    if pre_fault
+                    else ""
+                )
+                + f"Saved Summary File: {saved_name}"
             )
             with self._state_lock:
                 self._pending_completion_notice = (kind, title, body)
@@ -354,6 +404,67 @@ class ThermalDeratingApp:
         if self.engine is not None:
             self.engine.request_stop()
 
+    def _start_alert_sound(self) -> None:
+        """Start a non-blocking repeating double-beep alarm (Windows only, daemon thread)."""
+        if sys.platform != "win32":
+            return
+        if self._alert_thread is not None and self._alert_thread.is_alive():
+            return
+        try:
+            import winsound
+        except Exception:
+            return
+        self._alert_stop_event.clear()
+        stop_evt = self._alert_stop_event
+
+        def _loop() -> None:
+            while not stop_evt.is_set():
+                try:
+                    winsound.Beep(1200, 220)
+                    if stop_evt.wait(0.12):
+                        break
+                    winsound.Beep(1200, 220)
+                except Exception:
+                    try:
+                        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                    except Exception:
+                        pass
+                if stop_evt.wait(2.5):
+                    break
+
+        self._alert_thread = threading.Thread(target=_loop, name="AlertSound", daemon=True)
+        self._alert_thread.start()
+
+    def _stop_alert_sound(self) -> None:
+        """Signal the alarm thread to stop immediately (safe to call any time)."""
+        try:
+            self._alert_stop_event.set()
+        except Exception:
+            pass
+
+    def _play_step_chime(self) -> None:
+        """Play a brief non-blocking ascending chime when advancing to a new power step."""
+        if sys.platform != "win32":
+            return
+        if self._alert_thread is not None and self._alert_thread.is_alive():
+            return
+        try:
+            import winsound
+        except Exception:
+            return
+
+        def _chime() -> None:
+            try:
+                winsound.Beep(880, 90)
+                winsound.Beep(1175, 130)
+            except Exception:
+                try:
+                    winsound.MessageBeep(winsound.MB_OK)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_chime, name="StepChime", daemon=True).start()
+
     def launch_gui(self, dev_mode: bool = False) -> None:
         import customtkinter as ctk
         from tkinter import filedialog, messagebox, ttk
@@ -363,9 +474,19 @@ class ThermalDeratingApp:
         if not dev_mode:
             self.settings["simulation_mode"] = False
 
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("IECEx.ThermalDerating.v1")
+            except Exception:
+                pass
+
+        icon_path = get_resource_path("assets/thermal.ico")
+
         ctk.set_appearance_mode("light")
         root = ctk.CTk()
         root.title(self.settings.get("app_name", "IECEx Thermal Derating"))
+        _apply_window_icon(root, icon_path, is_root=True, delayed=True)
         root.geometry("1340x800")
         if os.name == "nt":
             root.after(0, lambda: root.state("zoomed"))
@@ -396,6 +517,7 @@ class ThermalDeratingApp:
         def _open_about_modal() -> None:
             dlg = ctk.CTkToplevel(root)
             dlg.title(f"About — {APP_NAME}")
+            _apply_window_icon(dlg, icon_path, delayed=True)
             dlg.resizable(False, False)
             dlg.transient(root)
             dlg.grab_set()
@@ -509,7 +631,8 @@ class ThermalDeratingApp:
         def _open_settings() -> None:
             dlg = ctk.CTkToplevel(root)
             dlg.title("Settings & Test Configuration")
-            dlg.geometry("760x540")
+            _apply_window_icon(dlg, icon_path, delayed=True)
+            dlg.geometry("760x600")
             dlg.grab_set()
 
             ctrl = SettingsDialogController(self.settings, on_save=lambda s: save_settings(s))
@@ -517,35 +640,81 @@ class ThermalDeratingApp:
             psu_c = self.settings["psu"]
             wt_c = self.settings["power_meter"]
             gp_c = self.settings["logger_gp10"]
+            stab_c = self.settings.get("stability", {})
 
             grid = ctk.CTkFrame(dlg, fg_color="transparent")
             grid.pack(fill="both", expand=True, padx=14, pady=12)
 
             entries: Dict[str, ctk.StringVar] = {}
+            gpib_combos: Dict[str, Any] = {}
+            widgets_by_key: Dict[str, Any] = {}
+            std_gpib = [f"GPIB0::{n}" for n in range(1, 31)]
+            resistor_presets = ["None (Direct)", "1", "2.2", "4.7", "10", "22", "47", "100"]
+
+            def _with_current(options: List[str], current: str) -> List[str]:
+                cur = str(current).strip()
+                if cur and cur not in options:
+                    return [cur] + list(options)
+                return list(options)
+
+            def _block_wheel(w: Any) -> None:
+                for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    w.bind(seq, lambda _e: "break")
+
+            def _sync_fixed_dur_state(selected_mode: str) -> None:
+                dur_w = widgets_by_key.get("fixed_dur_s")
+                if dur_w is None:
+                    return
+                if selected_mode.strip().upper() == "FIXED_TIME":
+                    dur_w.configure(state="normal")
+                else:
+                    dur_w.configure(state="disabled")
+
+            # (label, key, value, widget_kind, options)
             fields = [
-                ("UUT Part / Model", "part_model", uut.get("part_model", "")),
-                ("Sample ID", "sample_id", uut.get("sample_id", "")),
-                ("Operator", "operator", uut.get("operator", "")),
-                ("Series Resistor (Ω) [None (Direct) if unused]", "series_resistor", uut.get("series_resistor", "None (Direct)")),
-                ("PSU Model (AUTO / E3648A / E3633A)", "psu_model", psu_c.get("model_preference", "AUTO")),
-                ("PSU GPIB Address", "psu_addr", psu_c.get("visa_address", "GPIB0::5")),
-                ("PSU Voltage Range (LOW_8V / HIGH_20V)", "psu_range", psu_c.get("voltage_range", "HIGH_20V")),
-                ("WT Meter GPIB Address", "wt_addr", wt_c.get("visa_address", "GPIB0::1")),
-                ("GP10 IP Address", "gp_ip", gp_c.get("ip_address", "192.168.1.50")),
-                ("GP10 Port (34434 ASCII / 502 Modbus)", "gp_port", str(gp_c.get("port", 34434))),
-                ("GP10 Lead TC Channel", "gp_lead", gp_c.get("lead_channel", "0004")),
-                ("GP10 Ambient TC Channel", "gp_amb", gp_c.get("ambient_channel", "0005")),
-                ("Simulation Speed Scale (1x / 10x / 30x)", "sim_scale", str(self.settings.get("sim_time_scale", 10.0))),
+                ("UUT Part / Model", "part_model", uut.get("part_model", ""), "entry", None),
+                ("Sample ID", "sample_id", uut.get("sample_id", ""), "entry", None),
+                ("Operator", "operator", uut.get("operator", ""), "entry", None),
+                ("Series Resistor (Ω)", "series_resistor", uut.get("series_resistor", "None (Direct)"), "combo", resistor_presets),
+                ("PSU Model", "psu_model", psu_c.get("model_preference", "AUTO"), "option", ["AUTO", "E3648A", "E3633A"]),
+                ("PSU GPIB Address", "psu_addr", psu_c.get("visa_address", "GPIB0::5"), "combo", std_gpib),
+                ("PSU Voltage Range", "psu_range", psu_c.get("voltage_range", "HIGH_20V"), "option", ["LOW_8V", "HIGH_20V"]),
+                ("WT Meter GPIB Address", "wt_addr", wt_c.get("visa_address", "GPIB0::1"), "combo", std_gpib),
+                ("GP10 IP Address", "gp_ip", gp_c.get("ip_address", "192.168.1.50"), "entry", None),
+                ("GP10 Port (34434 ASCII / 502 Modbus)", "gp_port", str(gp_c.get("port", 34434)), "combo", ["34434", "502"]),
+                ("GP10 Lead TC Channel", "gp_lead", gp_c.get("lead_channel", "0004"), "entry", None),
+                ("GP10 Ambient TC Channel", "gp_amb", gp_c.get("ambient_channel", "0005"), "entry", None),
+                ("Step Mode", "stab_mode", stab_c.get("mode", "AUTO_STABILIZE"), "option", ["AUTO_STABILIZE", "FIXED_TIME"]),
+                ("Fixed Step Duration (s)", "fixed_dur_s", str(int(float(stab_c.get("fixed_step_duration_s", 600.0)))), "combo", ["60", "300", "600", "900", "1200"]),
+                ("Simulation Speed Scale (1x / 10x / 30x)", "sim_scale", str(self.settings.get("sim_time_scale", 10.0)), "entry", None),
             ]
 
-            for i, (label_txt, key, val) in enumerate(fields):
+            for i, (label_txt, key, val, kind, opts) in enumerate(fields):
                 r, c = divmod(i, 2)
-                var = ctk.StringVar(value=str(val))
+                val_str = str(val)
+                var = ctk.StringVar(value=val_str)
                 entries[key] = var
                 cell = ctk.CTkFrame(grid, fg_color="transparent")
                 cell.grid(row=r, column=c, sticky="ew", padx=8, pady=4)
                 ctk.CTkLabel(cell, text=label_txt, anchor="w").pack(fill="x")
-                ctk.CTkEntry(cell, textvariable=var).pack(fill="x")
+                if kind == "option" and opts is not None:
+                    cmd = _sync_fixed_dur_state if key == "stab_mode" else None
+                    w = ctk.CTkOptionMenu(cell, values=_with_current(opts, val_str), variable=var, command=cmd)
+                    w.pack(fill="x")
+                    _block_wheel(w)
+                    widgets_by_key[key] = w
+                elif kind == "combo" and opts is not None:
+                    w = ctk.CTkComboBox(cell, values=_with_current(opts, val_str), variable=var)
+                    w.pack(fill="x")
+                    _block_wheel(w)
+                    widgets_by_key[key] = w
+                    if key in ("psu_addr", "wt_addr"):
+                        gpib_combos[key] = w
+                else:
+                    w = ctk.CTkEntry(cell, textvariable=var)
+                    w.pack(fill="x")
+                    widgets_by_key[key] = w
+            _sync_fixed_dur_state(entries["stab_mode"].get())
             grid.grid_columnconfigure(0, weight=1)
             grid.grid_columnconfigure(1, weight=1)
 
@@ -553,8 +722,12 @@ class ThermalDeratingApp:
                 try:
                     sim_scale = float(entries["sim_scale"].get() or 10.0)
                     gp_port = int(entries["gp_port"].get() or 34434)
+                    fixed_dur_s = float(entries["fixed_dur_s"].get() or 600.0)
                 except ValueError as exc:
                     messagebox.showerror("Invalid Input", f"Please enter valid numeric values.\n{exc}")
+                    return
+                if fixed_dur_s < 10.0:
+                    messagebox.showerror("Invalid Input", "Fixed Step Duration (s) must be at least 10.0 seconds.")
                     return
                 ctrl.apply_updates({
                     "sim_time_scale": sim_scale,
@@ -576,8 +749,29 @@ class ThermalDeratingApp:
                         "lead_channel": entries["gp_lead"].get().strip(),
                         "ambient_channel": entries["gp_amb"].get().strip(),
                     },
+                    "stability": {
+                        "mode": entries["stab_mode"].get().strip() or "AUTO_STABILIZE",
+                        "fixed_step_duration_s": fixed_dur_s,
+                    },
                 })
                 dlg.destroy()
+
+            def _on_scan_gpib() -> None:
+                detected = ctrl.scan_gpib_resources()
+                if detected:
+                    for key, combo in gpib_combos.items():
+                        cur_val = entries[key].get().strip()
+                        merged: List[str] = []
+                        for item in ([cur_val] if cur_val else []) + list(detected) + std_gpib:
+                            if item and item not in merged:
+                                merged.append(item)
+                        combo.configure(values=merged)
+                messagebox.showinfo(
+                    "VISA Resources",
+                    ("Detected resources (added to GPIB dropdowns):\n" + "\n".join(detected))
+                    if detected
+                    else "No VISA resources found",
+                )
 
             btn_bar = ctk.CTkFrame(dlg, fg_color="transparent")
             btn_bar.pack(fill="x", padx=14, pady=(0, 12))
@@ -585,10 +779,10 @@ class ThermalDeratingApp:
                 btn_bar,
                 text="Scan GPIB",
                 width=100,
-                command=lambda: messagebox.showinfo("VISA Resources", "\n".join(ctrl.scan_gpib_resources()) or "No VISA resources found"),
+                command=_on_scan_gpib,
             )
             btn_scan_gpib.pack(side="left", padx=4)
-            ToolTip(btn_scan_gpib, "Scan connected PyVISA / GPIB instruments and display detected addresses.")
+            ToolTip(btn_scan_gpib, "Scan connected PyVISA / GPIB instruments and populate the GPIB address dropdowns.")
 
             btn_test_gp10 = ctk.CTkButton(
                 btn_bar,
@@ -721,6 +915,7 @@ class ThermalDeratingApp:
                 save_settings(self.settings)
                 if not _on_connect() or not self.is_equipment_connected():
                     return
+                self._last_chime_step = None
                 _set_controls_locked(True)
                 self.start_test(run_in_background=True, sim_sleep_s=0.15)
             except Exception as exc:
@@ -822,10 +1017,56 @@ class ThermalDeratingApp:
             text_color="#FFFFFF",
             command=_on_sim_open_tc,
         )
-        btn_sim_open.pack(fill="x", padx=10, pady=(0, 8))
+        btn_sim_open.pack(fill="x", padx=10, pady=(0, 4))
         ToolTip(
             btn_sim_open,
             "Inject an open-circuit/burnout thermocouple reading ('OPEN') in Simulation Mode to test immediate TC_OPEN_FAULT cutoff.",
+        )
+
+        def _on_sim_uut_burn() -> None:
+            if not self.settings.get("simulation_mode", False):
+                return
+            if self.power_meter is not None and hasattr(self.power_meter, "inject_uut_open_burn"):
+                self.power_meter.inject_uut_open_burn()
+                self.log_event("INFO", "Simulation fault injected: UUT Open-Circuit Burn")
+
+        def _on_sim_uut_short() -> None:
+            if not self.settings.get("simulation_mode", False):
+                return
+            if self.power_meter is not None and hasattr(self.power_meter, "inject_uut_short_overload"):
+                self.power_meter.inject_uut_short_overload()
+                self.log_event("INFO", "Simulation fault injected: UUT Short-Circuit / Overload (OL)")
+
+        btn_sim_uut_burn = ctk.CTkButton(
+            sim_fault_panel,
+            text="Sim: UUT Burn (Open)",
+            height=28,
+            font=("Segoe UI", 11),
+            fg_color="#EA580C",
+            hover_color="#C2410C",
+            text_color="#FFFFFF",
+            command=_on_sim_uut_burn,
+        )
+        btn_sim_uut_burn.pack(fill="x", padx=10, pady=(0, 4))
+        ToolTip(
+            btn_sim_uut_burn,
+            "Simulate a blown/open-circuit UUT (I ~ 0 A, P ~ 0 W) in Simulation Mode to test UUT_OPEN_BURN_VERIFY cutoff.",
+        )
+
+        btn_sim_uut_short = ctk.CTkButton(
+            sim_fault_panel,
+            text="Sim: UUT Short (OL)",
+            height=28,
+            font=("Segoe UI", 11),
+            fg_color="#991B1B",
+            hover_color="#7F1D1D",
+            text_color="#FFFFFF",
+            command=_on_sim_uut_short,
+        )
+        btn_sim_uut_short.pack(fill="x", padx=10, pady=(0, 8))
+        ToolTip(
+            btn_sim_uut_short,
+            "Simulate a shorted UUT triggering Power Meter Overload (OL) in Simulation Mode to test OL_STOP_VERIFY cutoff.",
         )
 
         _sync_sim_fault_panel()
@@ -869,16 +1110,16 @@ class ThermalDeratingApp:
         tab_graph = tabs.add("Graph")
         tab_data = tabs.add("Data / CSV")
         tab_report = tabs.add("Report Preview")
+        tab_log = tabs.add("System Log")
 
-        # Tab 1: Graph (upper ~70%) + System Log (lower ~30%)
+        # Tab 1: Graph (full height)
         tab_graph.grid_columnconfigure(0, weight=1)
-        tab_graph.grid_rowconfigure(0, weight=7)
-        tab_graph.grid_rowconfigure(1, weight=3)
+        tab_graph.grid_rowconfigure(0, weight=1)
 
         graph_frame = ctk.CTkFrame(tab_graph, fg_color="transparent")
-        graph_frame.grid(row=0, column=0, sticky="nsew", padx=6, pady=(4, 2))
+        graph_frame.grid(row=0, column=0, sticky="nsew", padx=6, pady=(4, 6))
 
-        fig = Figure(figsize=(8.5, 3.6), dpi=96)
+        fig = Figure(figsize=(8.5, 4.5), dpi=96)
         ax = fig.add_subplot(111)
         ax.set_title("Lead Temperature (°C) over Time (Filtered)")
         ax.set_xlabel("Time (min)")
@@ -887,8 +1128,9 @@ class ThermalDeratingApp:
         canvas = FigureCanvasTkAgg(fig, master=graph_frame)
         canvas.get_tk_widget().pack(fill="both", expand=True)
 
-        log_panel = ctk.CTkFrame(tab_graph, fg_color="#F8FAFC", corner_radius=8, border_width=1, border_color="#E2E8F0")
-        log_panel.grid(row=1, column=0, sticky="nsew", padx=6, pady=(4, 6))
+        # Tab 4: System Log (adjacent to Report Preview)
+        log_panel = ctk.CTkFrame(tab_log, fg_color="#F8FAFC", corner_radius=8, border_width=1, border_color="#E2E8F0")
+        log_panel.pack(fill="both", expand=True, padx=6, pady=6)
 
         log_bar = ctk.CTkFrame(log_panel, fg_color="transparent")
         log_bar.pack(fill="x", padx=8, pady=(4, 2))
@@ -962,11 +1204,14 @@ class ThermalDeratingApp:
             )
             if p:
                 exp = _get_export_helper(meta_snap)
+                with self._state_lock:
+                    pf_snap = dict(self.last_pre_fault_info) if self.last_pre_fault_info and not self.loaded_past_csv_name else None
                 exp.write_summary_csv(
                     records_snap,
                     stop_reason=stop_reason_snap,
                     target_path=Path(p),
                     duration_formatted=dur_snap,
+                    pre_fault_info=pf_snap,
                 )
                 self.log_event("INFO", f"Exported Summary CSV: {p}")
                 messagebox.showinfo("Export CSV", f"Saved to {p}")
@@ -986,7 +1231,9 @@ class ThermalDeratingApp:
             )
             if p:
                 exp = _get_export_helper(meta_snap)
-                exp.export_excel(records_snap, target_path=Path(p), duration_formatted=dur_snap)
+                with self._state_lock:
+                    pf_snap = dict(self.last_pre_fault_info) if self.last_pre_fault_info and not self.loaded_past_csv_name else None
+                exp.export_excel(records_snap, target_path=Path(p), duration_formatted=dur_snap, pre_fault_info=pf_snap)
                 self.log_event("INFO", f"Exported Excel Report: {p}")
                 messagebox.showinfo("Export Excel", f"Saved to {p}")
 
@@ -1051,20 +1298,31 @@ class ThermalDeratingApp:
         rep_meta_strip.pack(fill="x", pady=(0, 8))
         rep_meta_line1 = ctk.CTkLabel(
             rep_meta_strip,
-            text="UUT: - | Sample ID: - | Operator: - | Mode: - | Duration: - | Status: Ready",
+            text="Mode: -  |  Duration: -  |  Status: Ready",
             font=("Segoe UI", 11, "bold"),
             text_color="#1E293B",
             anchor="w",
+            justify="left",
+            wraplength=880,
         )
         rep_meta_line1.pack(fill="x", padx=12, pady=(6, 1))
         rep_meta_line2 = ctk.CTkLabel(
             rep_meta_strip,
-            text="Equipment: - | Stable Steps: 0 | Peak Lead: - | Max Power: - | Max Rth: -",
+            text="PSU: - V / - A  |  Power: - W  |  Lead Temp: - °C  |  Ambient: - °C",
             font=("Segoe UI", 11),
             text_color="#475569",
             anchor="w",
+            justify="left",
+            wraplength=880,
         )
         rep_meta_line2.pack(fill="x", padx=12, pady=(0, 6))
+
+        def _update_rep_wrap(event: Any) -> None:
+            w = max(320, int(event.width) - 28)
+            rep_meta_line1.configure(wraplength=w)
+            rep_meta_line2.configure(wraplength=w)
+
+        rep_meta_strip.bind("<Configure>", _update_rep_wrap)
 
         rep_fig = Figure(figsize=(9.0, 4.2), dpi=96)
         rep_ax_dt = rep_fig.add_subplot(121)
@@ -1131,6 +1389,7 @@ class ThermalDeratingApp:
                 with self._state_lock:
                     times_for_html = list(self.plot_times) if not self.loaded_past_csv_name else None
                     temps_for_html = list(self.plot_temps) if not self.loaded_past_csv_name else None
+                    pf_snap = dict(self.last_pre_fault_info) if self.last_pre_fault_info and not self.loaded_past_csv_name else None
                 exp.export_html_report(
                     records_snap,
                     stop_reason=stop_reason_snap,
@@ -1138,6 +1397,7 @@ class ThermalDeratingApp:
                     duration_formatted=dur_snap,
                     time_history_min=times_for_html,
                     temp_history_c=temps_for_html,
+                    pre_fault_info=pf_snap,
                 )
                 self.log_event("INFO", f"Saved HTML Report: {p}")
                 messagebox.showinfo("Report Saved", f"HTML report saved to {p}")
@@ -1189,26 +1449,71 @@ class ThermalDeratingApp:
             peak_lead = f"{max((r.max_lead_c for r in records_snap), default=0.0):.1f} °C" if records_snap else "-"
             max_pwr = f"{max((r.power_w for r in records_snap), default=0.0):.3f} W" if records_snap else "-"
 
-            uut_type_txt = meta.get("UUT Type", self.settings["uut"].get("uut_type", ""))
-            part_txt = meta.get("UUT Part / Model", self.settings["uut"].get("part_model", ""))
-            sample_txt = meta.get("Sample ID", self.settings["uut"].get("sample_id", ""))
-            op_txt = meta.get("Operator", self.settings["uut"].get("operator", ""))
-            psu_txt = meta.get("PSU", self.equipment_labels["psu"])
-            meter_txt = meta.get("Power Meter", self.equipment_labels["meter"])
-            logger_txt = meta.get("Data Logger", self.equipment_labels["logger"])
             mode_txt = meta.get("Mode", "SIMULATION" if self.settings.get("simulation_mode", True) else "LIVE")
             dur_txt = meta.get("Test Duration", self.last_duration_formatted or "-")
 
+            def _short_status(reason: str) -> str:
+                r = (reason or "").upper()
+                if not r:
+                    return "RUNNING"
+                if "UUT_OPEN_BURN" in r:
+                    return "UUT_OPEN_BURN"
+                if "OVERLOAD" in r or "(OL)" in r or "OL_STOP" in r:
+                    return "OL_STOP"
+                if "CUTOFF" in r:
+                    return "CUTOFF_130C"
+                if "TC_OPEN" in r:
+                    return "TC_OPEN_FAULT"
+                if "TC FAULT" in r or "TC_FAULT" in r:
+                    return "TC_FAULT"
+                if "COMM_FAULT" in r:
+                    return "COMM_FAULT"
+                if "STOPPED" in r:
+                    return "STOPPED"
+                if "COMPLETED" in r or "MAX_STEPS" in r:
+                    return "COMPLETED"
+                return reason[:24]
+
+            with self._state_lock:
+                pf_snap = dict(self.last_pre_fault_info) if self.last_pre_fault_info and not past_filename else None
+                latest_snap = dict(self.latest_sample) if self.latest_sample and not past_filename else None
+
+            if pf_snap:
+                v_disp = float(pf_snap.get("pre_fault_voltage_v", 0.0))
+                i_disp = float(pf_snap.get("pre_fault_current_a", 0.0))
+                p_disp = float(pf_snap.get("pre_fault_power_w", 0.0))
+                lead_disp = float(pf_snap.get("pre_fault_lead_temp_c", 0.0))
+                amb_disp = float(pf_snap.get("pre_fault_ambient_c", 0.0))
+            elif past_filename and "Pre-Fault Voltage (V)" in meta:
+                v_disp = float(meta.get("Pre-Fault Voltage (V)", 0.0))
+                i_disp = float(meta.get("Pre-Fault Current (A)", 0.0))
+                p_disp = float(meta.get("Pre-Fault Power (W)", 0.0))
+                last_r = records_snap[-1] if records_snap else None
+                lead_disp = last_r.max_lead_c if last_r else 0.0
+                amb_disp = last_r.ambient_c if last_r else 0.0
+            elif records_snap:
+                last_r = records_snap[-1]
+                v_disp = last_r.voltage_v
+                i_disp = last_r.current_a
+                p_disp = last_r.power_w
+                lead_disp = last_r.max_lead_c
+                amb_disp = last_r.ambient_c
+            elif latest_snap:
+                v_disp = float(latest_snap.get("voltage_v", 0.0))
+                i_disp = float(latest_snap.get("current_a", 0.0))
+                p_disp = float(latest_snap.get("power_w", 0.0))
+                lead_disp = float(latest_snap.get("lead_filtered_c", 0.0))
+                amb_disp = float(latest_snap.get("ambient_c", 0.0))
+            else:
+                v_disp = i_disp = p_disp = lead_disp = amb_disp = 0.0
+
             rep_meta_line1.configure(
-                text=(
-                    f"UUT: {uut_type_txt} ({part_txt})  |  Sample ID: {sample_txt}  |  Operator: {op_txt}  |  "
-                    f"Mode: {mode_txt}  |  Duration: {dur_txt}  |  Status: {stop_reason_snap or 'Running'}"
-                )
+                text=f"Mode: {mode_txt}  |  Duration: {dur_txt}  |  Status: {_short_status(stop_reason_snap)}"
             )
             rep_meta_line2.configure(
                 text=(
-                    f"PSU: {psu_txt}  |  Meter: {meter_txt}  |  Logger: {logger_txt}  |  "
-                    f"Stable Steps: {len(stable)}  |  Peak Lead: {peak_lead}  |  Max Power: {max_pwr}  |  Max Rth: {max_rth}"
+                    f"PSU: {v_disp:.4f} V / {i_disp:.4f} A  |  Power: {p_disp:.4f} W  |  "
+                    f"Lead Temp: {lead_disp:.2f} °C  |  Ambient: {amb_disp:.2f} °C"
                 )
             )
 
@@ -1308,6 +1613,14 @@ class ThermalDeratingApp:
                     btn_start.configure(state="normal")
 
             if s:
+                cur_step = s.get("step")
+                if isinstance(cur_step, int):
+                    if self._last_chime_step is None:
+                        self._last_chime_step = cur_step
+                    elif cur_step > self._last_chime_step:
+                        self._last_chime_step = cur_step
+                        self._play_step_chime()
+
                 lead_num = s.get("lead_filtered_c")
                 amb_num = s.get("ambient_c")
                 pwr_num = s.get("power_w")
@@ -1333,10 +1646,52 @@ class ThermalDeratingApp:
                     vi_val.configure(text=f"{float(v_num):.4f} V | {float(i_num):.4f} A")
                 else:
                     vi_val.configure(text="-- V | -- A")
-                if self.engine is not None and self.engine.is_paused():
-                    vi_sub.configure(text="PAUSED (Awaiting Stop Confirmation)")
+                if is_running and self.engine is not None and self.engine.is_paused():
+                    vi_sub.configure(text="PAUSED (Awaiting Stop Confirmation)", text_color="#D97706")
+                elif not is_running and stop_reason_snap:
+                    ru = stop_reason_snap.upper()
+                    if "TC_OPEN" in ru:
+                        short_lbl, st_col = "OPEN TC", "#DC2626"
+                    elif "TC FAULT" in ru or "TC_FAULT" in ru:
+                        short_lbl, st_col = "TC FAULT", "#DC2626"
+                    elif "UUT_OPEN_BURN" in ru:
+                        short_lbl, st_col = "UUT BURN", "#DC2626"
+                    elif "OVERLOAD" in ru or "(OL)" in ru or "OL_STOP" in ru:
+                        short_lbl, st_col = "UUT SHORT", "#DC2626"
+                    elif "CUTOFF" in ru:
+                        short_lbl, st_col = "CUTOFF 130°C", "#EA580C"
+                    elif "COMM_FAULT" in ru:
+                        short_lbl, st_col = "COMM FAULT", "#DC2626"
+                    elif "STOPPED" in ru:
+                        short_lbl, st_col = "STOPPED", "#D97706"
+                    elif "COMPLETED" in ru or "MAX_STEPS" in ru:
+                        short_lbl, st_col = "COMPLETED", "#16A34A"
+                    else:
+                        short_lbl, st_col = "STOPPED", "#DC2626"
+                    vi_sub.configure(text=f"Step {s.get('step', '-')} • {short_lbl}", text_color=st_col)
                 else:
-                    vi_sub.configure(text=f"Step {s.get('step', '-')} • {s.get('status', '')}")
+                    vi_sub.configure(text=f"Step {s.get('step', '-')} • {s.get('status', '')}", text_color="#16A34A")
+            elif not is_running and stop_reason_snap:
+                ru = stop_reason_snap.upper()
+                if "TC_OPEN" in ru:
+                    short_lbl, st_col = "OPEN TC", "#DC2626"
+                elif "TC FAULT" in ru or "TC_FAULT" in ru:
+                    short_lbl, st_col = "TC FAULT", "#DC2626"
+                elif "UUT_OPEN_BURN" in ru:
+                    short_lbl, st_col = "UUT BURN", "#DC2626"
+                elif "OVERLOAD" in ru or "(OL)" in ru or "OL_STOP" in ru:
+                    short_lbl, st_col = "UUT SHORT", "#DC2626"
+                elif "CUTOFF" in ru:
+                    short_lbl, st_col = "CUTOFF 130°C", "#EA580C"
+                elif "COMM_FAULT" in ru:
+                    short_lbl, st_col = "COMM FAULT", "#DC2626"
+                elif "STOPPED" in ru:
+                    short_lbl, st_col = "STOPPED", "#D97706"
+                elif "COMPLETED" in ru or "MAX_STEPS" in ru:
+                    short_lbl, st_col = "COMPLETED", "#16A34A"
+                else:
+                    short_lbl, st_col = "STOPPED", "#DC2626"
+                vi_sub.configure(text=f"Step 1 • {short_lbl}", text_color=st_col)
 
             if times_snap:
                 ax.clear()
@@ -1387,9 +1742,12 @@ class ThermalDeratingApp:
                     self._tc_modal_open = True
                     modal = ctk.CTkToplevel(root)
                     modal.title("Thermocouple Detachment Suspected")
+                    _apply_window_icon(modal, icon_path, delayed=True)
                     modal.geometry("500x240")
                     modal.grab_set()
+                    self._start_alert_sound()
                     modal.protocol("WM_DELETE_WINDOW", lambda: modal.bell())
+                    modal.bind("<Destroy>", lambda e: self._stop_alert_sound() if e.widget is modal else None)
 
                     ctk.CTkLabel(
                         modal,
@@ -1414,6 +1772,7 @@ class ThermalDeratingApp:
                     btn_row.pack(fill="x", padx=18, pady=(0, 14))
 
                     def _on_proceed() -> None:
+                        self._stop_alert_sound()
                         with self._state_lock:
                             self._tc_warning_active = False
                         self._tc_modal_open = False
@@ -1424,6 +1783,7 @@ class ThermalDeratingApp:
                         modal.destroy()
 
                     def _on_stop_tc() -> None:
+                        self._stop_alert_sound()
                         with self._state_lock:
                             self._tc_warning_active = False
                         self._tc_modal_open = False
@@ -1461,16 +1821,26 @@ class ThermalDeratingApp:
 
             if completion_notice:
                 kind, title, body = completion_notice
-                if kind == "error":
-                    messagebox.showerror(title, body)
-                elif kind == "warning":
-                    messagebox.showwarning(title, body)
-                else:
-                    messagebox.showinfo(title, body)
+                is_fault = kind == "error" or any(
+                    tok in body.upper()
+                    for tok in ("TC_OPEN", "COMM_FAULT", "TC FAULT", "UUT_OPEN_BURN", "OVERLOAD", "(OL)")
+                )
+                if is_fault:
+                    self._start_alert_sound()
+                try:
+                    if kind == "error":
+                        messagebox.showerror(title, body)
+                    elif kind == "warning":
+                        messagebox.showwarning(title, body)
+                    else:
+                        messagebox.showinfo(title, body)
+                finally:
+                    self._stop_alert_sound()
 
             root.after(500, _poll_ui)
 
         def _on_close() -> None:
+            self._stop_alert_sound()
             with self._state_lock:
                 running = self._test_running
             if running:
@@ -1488,6 +1858,7 @@ class ThermalDeratingApp:
                 self.disconnect_equipment()
             except Exception:
                 pass
+            self._stop_alert_sound()
             root.destroy()
 
         root.protocol("WM_DELETE_WINDOW", _on_close)

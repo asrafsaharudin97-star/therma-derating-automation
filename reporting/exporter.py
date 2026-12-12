@@ -165,12 +165,23 @@ class ReportExporter:
             "max_rth_label": "Max Rth (Stable)" if max_is_stable else "Max Rth (All Steps)",
         }
 
+    @staticmethod
+    def format_pre_fault_text(pre_fault_info: Optional[Dict[str, Any]]) -> str:
+        if not pre_fault_info:
+            return ""
+        v = float(pre_fault_info.get("pre_fault_voltage_v", 0.0))
+        i = float(pre_fault_info.get("pre_fault_current_a", 0.0))
+        p = float(pre_fault_info.get("pre_fault_power_w", 0.0))
+        ft = str(pre_fault_info.get("fault_type", "FAULT"))
+        return f"{v:.4f} V | {i:.4f} A | {p:.4f} W (before {ft})"
+
     def write_summary_csv(
         self,
         records: List[StepSummaryRecord],
         stop_reason: str = "",
         target_path: Optional[Path] = None,
         duration_formatted: str = "",
+        pre_fault_info: Optional[Dict[str, Any]] = None,
     ) -> Path:
         out_path = target_path or self.summary_csv_path
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,6 +212,12 @@ class ReportExporter:
                 f.write(f"# Test Duration,{duration_formatted}\n")
             if stop_reason:
                 f.write(f"# Stop Reason,{stop_reason}\n")
+            if pre_fault_info:
+                f.write(f"# Fault Type,{pre_fault_info.get('fault_type', '')}\n")
+                f.write(f"# Pre-Fault Voltage (V),{float(pre_fault_info.get('pre_fault_voltage_v', 0.0)):.4f}\n")
+                f.write(f"# Pre-Fault Current (A),{float(pre_fault_info.get('pre_fault_current_a', 0.0)):.4f}\n")
+                f.write(f"# Pre-Fault Power (W),{float(pre_fault_info.get('pre_fault_power_w', 0.0)):.4f}\n")
+                f.write(f"# Pre-Fault (Last Valid),{self.format_pre_fault_text(pre_fault_info)}\n")
 
             writer = csv.writer(f)
             writer.writerow(self.SUMMARY_HEADERS)
@@ -227,6 +244,7 @@ class ReportExporter:
         records: List[StepSummaryRecord],
         target_path: Optional[Path] = None,
         duration_formatted: str = "",
+        pre_fault_info: Optional[Dict[str, Any]] = None,
     ) -> Path:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -253,6 +271,8 @@ class ReportExporter:
             ("Avg Rth (°C/W)", rth_stats["avg_rth_text"]),
             ("Max Rth (°C/W)", rth_stats["max_rth_text"]),
         ]
+        if pre_fault_info:
+            meta_rows.append(("Pre-Fault (Last Valid)", self.format_pre_fault_text(pre_fault_info)))
         for r_idx, (k, v) in enumerate(meta_rows, start=1):
             ws.cell(row=r_idx, column=1, value=k).font = Font(bold=True, color="1F3A52")
             ws.cell(row=r_idx, column=2, value=v)
@@ -403,6 +423,7 @@ class ReportExporter:
         duration_formatted: str = "",
         time_history_min: Optional[List[float]] = None,
         temp_history_c: Optional[List[float]] = None,
+        pre_fault_info: Optional[Dict[str, Any]] = None,
     ) -> Path:
         out_path = target_path or self.summary_csv_path.with_suffix(".html")
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -476,6 +497,7 @@ class ReportExporter:
     <b>UUT:</b> {uut.get('uut_type', '')} ({uut.get('part_model', '')}) | <b>Sample ID:</b> {uut.get('sample_id', '')} | <b>Operator:</b> {uut.get('operator', '')} | <b>Series Resistor:</b> {res_label}<br>
     <b>PSU:</b> {self.equipment_info.get('psu', '')} | <b>Meter:</b> {self.equipment_info.get('meter', '')} | <b>Logger:</b> {self.equipment_info.get('logger', '')}<br>
     <b>Mode:</b> {'SIMULATION' if self.settings.get('simulation_mode', True) else 'LIVE'} | <b>Generated:</b> {datetime.now().strftime(DATETIME_FMT)} | <b>Test Duration:</b> {duration_formatted or '-'} | <b>Status:</b> {stop_reason or 'Completed'}
+    {f'<br><b>Pre-Fault (Last Valid):</b> {self.format_pre_fault_text(pre_fault_info)}' if pre_fault_info else ''}
   </div>
   <div class="kpis">
     <div class="kpi"><div class="kpi-title">Stable Steps</div><div class="kpi-val">{len(stable_recs)}</div></div>
